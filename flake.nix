@@ -15,7 +15,11 @@
           pyproject = true;
           src = ./.;
           build-system = [ pkgs.python3Packages.hatchling ];
+          dependencies = with pkgs.python3Packages; [ httpx numpy ];
           nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
+          pythonImportsCheck = [ "aivoice" ];
+          # unshare runs the model-conversion worker without network access.
+          makeWrapperArgs = [ "--prefix" "PATH" ":" "${pkgs.util-linux}/bin" ];
           meta = {
             description = "Local RVC voice conversion studio for Linux: safe model management, PipeWire routing, CUDA inference, Quickshell UI.";
             license = pkgs.lib.licenses.mit;
@@ -27,7 +31,8 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            (python3.withPackages (p: with p; [ pytest mypy ]))
+            (python3.withPackages (p: with p; [ httpx numpy pytest mypy ]))
+            util-linux
             ruff
           ];
         };
