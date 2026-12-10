@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
@@ -28,6 +30,7 @@ from aivoice.library import (
     install_url,
 )
 from aivoice.providers.hf import HuggingFace, ProviderError
+from aivoice.voices.record import RecordError
 
 EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_REFUSED, EXIT_PROVIDER, EXIT_INT = 0, 1, 2, 3, 4, 130
 USE_NOTE = (
@@ -274,11 +277,115 @@ def _stderr_event(enabled: bool, obj: dict[str, Any]) -> None:
         print(json.dumps(obj), file=sys.stderr, flush=True)
 
 
-def cmd_tts(ctx: Ctx, args: argparse.Namespace) -> int:
+def _voice_map(args: argparse.Namespace) -> dict[int, tuple[Any, str]]:
+    """Speaker -> (Reference, label) from --voice [N=]NAME, --ref, or the default voice."""
+    from aivoice.drama3.client import Reference
+    from aivoice.voices import profiles
+
+    voices: dict[int, tuple[Any, str]] = {}
+    use_default = True
+    for item in args.voice or []:
+        spk_s, sep, name = item.partition("=")
+        spk, name = (int(spk_s), name) if sep and spk_s.isdigit() else (0, item)
+        if name.lower() == "none":
+            use_default = False
+            continue
+        if spk in voices:
+            raise ValueError(f"speaker {spk} has two voices")
+        prof = profiles.get(name)
+        voices[spk] = (Reference(prof.reference_bytes(), prof.transcript), f"voice:{prof.name}")
+    if args.ref:
+        if not args.consent:
+            raise PermissionError(CONSENT_NOTE)
+        if 0 in voices:
+            raise ValueError("--ref and --voice both set speaker 0")
+        ref_text = args.ref_text
+        if args.ref_text_file:
+            ref_text = Path(args.ref_text_file).read_text(encoding="utf-8")
+        if not ref_text:
+            raise ValueError("--ref needs --ref-text or --ref-text-file (the exact transcript)")
+        voices[0] = (Reference.load(Path(args.ref).expanduser(), ref_text), "user")
+    if 0 not in voices and use_default:  # the default voice narrates speaker 0
+        name = profiles.default_name()
+        if name:
+            prof = profiles.get(name)
+            voices[0] = (Reference(prof.reference_bytes(), prof.transcript), f"voice:{prof.name}")
+    return voices
+
+
+def _synthesize(
+    args: argparse.Namespace,
+    text: str,
+    voices: dict[int, tuple[Any, str]],
+    out: Path,
+    *,
+    seed: int | None,
+    bits: int = 16,
+    force: bool = False,
+    keep_server: bool = False,
+    max_chars: int = 600,
+    anchor: bool = True,
+) -> dict[str, Any]:
     from aivoice.audio_out import write_wav
     from aivoice.drama3 import server
     from aivoice.drama3.backend import ATTRIBUTION, BACKEND, LICENSE_NAME, speak
-    from aivoice.drama3.client import Reference
+
+    rt, w, s = _drama3()
+    if voices and not w.can_clone:
+        raise PermissionError(
+            f"{w.mmproj.name} has no codec encoder, so it cannot clone a voice; "
+            "install an mmproj converted with the codec encoder (aivoice models)"
+        )
+    is_cancelled, restore = _cancellable()
+    progress = bool(getattr(args, "progress", False))
+
+    def on_wait(t: float) -> None:
+        if is_cancelled():
+            raise KeyboardInterrupt
+        _stderr_event(progress, {"event": "loading", "seconds": round(t, 1)})
+
+    def on_progress(seg: Any, res: Any, total: int) -> None:
+        ev = {"event": "segment", "index": seg.index, "total": total, "done": res is not None}
+        if res is not None:
+            ev.update(res.to_json())
+        _stderr_event(progress, ev)
+
+    try:
+        with server.session(rt, w, s, keep=keep_server, on_wait=on_wait) as (client, st, started):
+            speech = speak(
+                client,
+                text,
+                None,
+                seed,
+                max_chars,
+                on_progress,
+                is_cancelled,
+                anchor=anchor,
+                voices=voices,
+            )
+    finally:
+        restore()
+    write_wav(out, speech.audio, speech.sample_rate, bits, overwrite=force)
+    return {
+        "output": str(out),
+        "backend": BACKEND,
+        "model": {"path": st.model, "mmproj": st.mmproj, "build": st.build},
+        "cloned": bool(voices),
+        "voices": {str(k): v[1] for k, v in sorted(voices.items())},
+        "seed": seed,
+        "sample_rate": speech.sample_rate,
+        "bits": bits,
+        "duration_s": round(speech.duration_s, 3),
+        "seconds": round(speech.seconds, 3),
+        "server_started": started,
+        "segments": [r.to_json() for r in speech.segments],
+        "license": LICENSE_NAME,
+        "attribution": ATTRIBUTION,
+    }
+
+
+def cmd_tts(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice.drama3.backend import ATTRIBUTION, BACKEND, LICENSE_NAME
 
     if args.backend != BACKEND:
         raise ValueError(f"unknown backend {args.backend!r} (available: {BACKEND})")
@@ -291,78 +398,29 @@ def cmd_tts(ctx: Ctx, args: argparse.Namespace) -> int:
     out = Path(args.output).expanduser()
     if out.exists() and not args.force:
         raise ValueError(f"{out} exists (use --force to replace it)")
-    reference = None
-    if args.ref:
-        if not args.consent:
-            return _fail(args, "consent", CONSENT_NOTE, EXIT_REFUSED)
-        ref_text = args.ref_text
-        if args.ref_text_file:
-            ref_text = Path(args.ref_text_file).read_text(encoding="utf-8")
-        if not ref_text:
-            raise ValueError("--ref needs --ref-text or --ref-text-file (the exact transcript)")
-        reference = Reference.load(Path(args.ref).expanduser(), ref_text)
-    rt, w, s = _drama3()
-    if reference is not None and not w.can_clone:
-        return _fail(
-            args,
-            "refused",
-            f"{w.mmproj.name} has no codec encoder, so it cannot clone a voice; "
-            "install an mmproj converted with the codec encoder",
-            EXIT_REFUSED,
-        )
-    is_cancelled, restore = _cancellable()
-
-    def on_wait(t: float) -> None:
-        if is_cancelled():
-            raise KeyboardInterrupt
-        _stderr_event(args.progress, {"event": "loading", "seconds": round(t, 1)})
-
-    def on_progress(seg: Any, res: Any, total: int) -> None:
-        ev = {"event": "segment", "index": seg.index, "total": total, "done": res is not None}
-        if res is not None:
-            ev.update(res.to_json())
-        _stderr_event(args.progress, ev)
-
     try:
-        with server.session(rt, w, s, keep=args.keep_server, on_wait=on_wait) as (
-            client,
-            st,
-            started,
-        ):
-            speech = speak(
-                client,
-                text,
-                reference,
-                args.seed,
-                args.max_chars,
-                on_progress,
-                is_cancelled,
-                anchor=not args.no_anchor,
-            )
-    finally:
-        restore()
-    write_wav(out, speech.audio, speech.sample_rate, args.bits, overwrite=args.force)
-    payload = {
-        "output": str(out),
-        "backend": BACKEND,
-        "model": {"path": st.model, "mmproj": st.mmproj, "build": st.build},
-        "cloned": reference is not None,
-        "seed": args.seed,
-        "sample_rate": speech.sample_rate,
-        "bits": args.bits,
-        "duration_s": round(speech.duration_s, 3),
-        "seconds": round(speech.seconds, 3),
-        "server_started": started,
-        "segments": [r.to_json() for r in speech.segments],
-        "license": LICENSE_NAME,
-        "attribution": ATTRIBUTION,
-    }
+        voices = _voice_map(args)
+        payload = _synthesize(
+            args,
+            text,
+            voices,
+            out,
+            seed=args.seed,
+            bits=args.bits,
+            force=args.force,
+            keep_server=args.keep_server,
+            max_chars=args.max_chars,
+            anchor=not args.no_anchor,
+        )
+    except PermissionError as exc:
+        code = "consent" if str(exc) == CONSENT_NOTE else "refused"
+        return _fail(args, code, str(exc), EXIT_REFUSED)
     ctx.emit(
         "tts",
         payload,
         lambda: (
-            f"wrote {out} ({speech.duration_s:.1f} s, {len(speech.segments)} segment(s), "
-            f"{speech.seconds:.1f} s to generate)\n{ATTRIBUTION} - {LICENSE_NAME}"
+            f"wrote {out} ({payload['duration_s']:.1f} s, {len(payload['segments'])} segment(s), "
+            f"{payload['seconds']:.1f} s to generate)\n{ATTRIBUTION} - {LICENSE_NAME}"
         ),
     )
     return EXIT_OK
@@ -673,6 +731,196 @@ def cmd_models(ctx: Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---- voice profiles ----------------------------------------------------------
+
+PREVIEW_TEXT = (
+    "Hello! This is a short preview of this voice. "
+    "[whispers] It can whisper, too. [laughs] And laugh a little."
+)
+
+
+def _voice_line(p: Any, default: str | None) -> str:
+    r = p.data["reference"]
+    star = "*" if p.name == default else " "
+    warn = f"  ({len(r['analysis']['warnings'])} warning(s))" if r["analysis"]["warnings"] else ""
+    return (
+        f"{star} {p.name:24} {r['duration_s']:5.1f} s  consent: {p.data['consent']['basis']}{warn}"
+    )
+
+
+def _transcript(args: argparse.Namespace) -> str | None:
+    if getattr(args, "transcript_file", None):
+        return Path(args.transcript_file).read_text(encoding="utf-8")
+    t: str | None = getattr(args, "transcript", None)
+    return t
+
+
+def cmd_voices(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice.voices import profiles, record, refprep
+
+    a = args.vcmd
+    if a == "list":
+        default = profiles.default_name()
+        items = profiles.all_profiles()
+        ctx.emit(
+            "voices.list",
+            {"voices": [p.to_json() for p in items], "default": default},
+            lambda: (
+                "\n".join(_voice_line(p, default) for p in items)
+                or "no voices yet (aivoice voices create / record)"
+            ),
+        )
+        return EXIT_OK
+    if a == "show":
+        p = profiles.get(args.name)
+        ctx.emit("voices.profile", p.to_json(), lambda: json.dumps(p.to_json(), indent=2))
+        return EXIT_OK
+    if a == "passages":
+        ctx.emit(
+            "voices.passages",
+            {"passages": record.PASSAGES},
+            lambda: "\n".join(f"{i}: {t}" for i, t in enumerate(record.PASSAGES)),
+        )
+        return EXIT_OK
+    if a == "check":
+        audio, rate = refprep.load(Path(args.audio).expanduser())
+        _prepared, analysis = refprep.prepare(audio, rate)
+        ctx.emit(
+            "voices.check",
+            analysis.to_json(),
+            lambda: (
+                f"{analysis.duration_s:.1f} s of speech, SNR {analysis.snr_db:.0f} dB"
+                + "".join(f"\nwarning: {w}" for w in analysis.warnings)
+            ),
+        )
+        return EXIT_OK
+    if a in ("create", "record"):
+        consent = profiles.consent_record(args.consent, args.consent_note)
+        if a == "create":
+            transcript = _transcript(args)
+            if not transcript:
+                raise ValueError(
+                    "--transcript or --transcript-file: exactly what is said in the clip"
+                )
+            src = Path(args.audio).expanduser()
+            audio, rate = refprep.load(src)
+            source = {"kind": "file", "file": src.name}
+        else:
+            if not 0 <= args.passage < len(record.PASSAGES):
+                raise ValueError(f"--passage must be 0 to {len(record.PASSAGES) - 1}")
+            transcript = _transcript(args) or record.PASSAGES[args.passage]
+            if not ctx.json:
+                print(f"Read aloud:\n\n  {transcript}\n", file=sys.stderr)
+                for n in (3, 2, 1):
+                    print(f"  recording in {n}...", file=sys.stderr, flush=True)
+                    time.sleep(1)
+                print(
+                    f"  recording for {args.seconds:.0f} s (Ctrl-C to stop early)", file=sys.stderr
+                )
+            _stderr_event(
+                args.progress, {"event": "recording", "seconds": args.seconds, "text": transcript}
+            )
+            stop, restore = _cancellable()
+            try:
+                audio = record.record(
+                    args.seconds,
+                    args.input,
+                    should_stop=stop,
+                    on_level=(
+                        lambda t, db: _stderr_event(
+                            args.progress, {"event": "level", "t": round(t, 2), "dbfs": db}
+                        )
+                    ),
+                )
+            finally:
+                restore()
+            rate = refprep.RATE
+            source = {"kind": "recording", "input": args.input or "default"}
+        prof = profiles.create(
+            args.name, audio, rate, transcript, consent, source, overwrite=args.force
+        )
+        an = prof.data["reference"]["analysis"]
+        ctx.emit(
+            "voices.created",
+            prof.to_json(),
+            lambda: (
+                f"created voice {prof.name} ({prof.data['reference']['duration_s']:.1f} s)"
+                + "".join(f"\nwarning: {w}" for w in an["warnings"])
+            ),
+        )
+        return EXIT_OK
+    if a == "preview":
+        from aivoice.drama3.client import Reference
+
+        p = profiles.get(args.name)
+        out = Path(args.output).expanduser() if args.output else p.dir / "preview.wav"
+        voices = {0: (Reference(p.reference_bytes(), p.transcript), f"voice:{p.name}")}
+        try:
+            payload = _synthesize(
+                args,
+                args.text or PREVIEW_TEXT,
+                voices,
+                out,
+                seed=args.seed,
+                force=True,
+                keep_server=args.keep_server,
+            )
+        except PermissionError as exc:
+            return _fail(args, "refused", str(exc), EXIT_REFUSED)
+        if out.parent == p.dir:
+            os.chmod(out, 0o600)
+        if args.play:
+            import shutil as _sh
+            import subprocess as _sp
+
+            player = _sh.which("pw-play")
+            if player is None:
+                raise ValueError("pw-play (PipeWire) is not available to play the preview")
+            _sp.run([player, str(out)], check=False, timeout=600)  # noqa: S603
+        ctx.emit("voices.preview", payload, lambda: f"preview written to {out}")
+        return EXIT_OK
+    if a == "use":
+        if args.none:
+            profiles.set_default(None)
+            ctx.emit("voices.default", {"default": None}, lambda: "no default voice")
+            return EXIT_OK
+        if not args.name:
+            raise ValueError("give a voice name or --none")
+        profiles.set_default(args.name)
+        name = profiles.default_name()
+        ctx.emit("voices.default", {"default": name}, lambda: f"default voice: {name}")
+        return EXIT_OK
+    if a == "export":
+        dest = profiles.export(args.name, Path(args.output).expanduser(), overwrite=args.force)
+        ctx.emit(
+            "voices.exported",
+            {"file": str(dest)},
+            lambda: f"exported to {dest}\nit contains a recording of a voice: keep it private",
+        )
+        return EXIT_OK
+    if a == "import":
+        consent = profiles.consent_record(args.consent, args.consent_note)
+        prof = profiles.import_zip(
+            Path(args.file).expanduser(), consent, args.name, overwrite=args.force
+        )
+        ctx.emit("voices.created", prof.to_json(), lambda: f"imported voice {prof.name}")
+        return EXIT_OK
+    # delete
+    prof = profiles.get(args.name)
+    if not args.yes:
+        ctx.emit(
+            "voices.plan",
+            {"delete": prof.to_json()},
+            lambda: (
+                f"would delete voice {prof.name} and its recording at {prof.dir}\nre-run with --yes"
+            ),
+        )
+        return EXIT_REFUSED
+    profiles.delete(args.name)
+    ctx.emit("voices.deleted", {"name": prof.name}, lambda: f"deleted voice {prof.name}")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aivoice", description="Local RVC voice conversion studio for Linux."
@@ -743,6 +991,12 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--script", help="UTF-8 text file to speak ('-' for stdin)")
     sp.add_argument("--backend", default="drama3-local")
     sp.add_argument("-o", "--output", required=True, help="output .wav")
+    sp.add_argument(
+        "--voice",
+        action="append",
+        metavar="[N=]NAME",
+        help="voice profile for speaker N (default 0); repeatable; 'none' skips the default voice",
+    )
     sp.add_argument("--ref", help="reference clip to clone (wav/mp3, first 30 s used)")
     sp.add_argument("--ref-text", help="exact transcript of --ref")
     sp.add_argument("--ref-text-file", help="file with the exact transcript of --ref")
@@ -809,6 +1063,66 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--note")
     m.add_argument("--move", action="store_true", help="move instead of copy")
     mp.set_defaults(func=cmd_models)
+
+    vp = sub.add_parser("voices", help="voice profiles: create, record, preview, use, ...")
+    vsub = vp.add_subparsers(dest="vcmd", required=True)
+
+    def consent_args(x: argparse.ArgumentParser) -> None:
+        x.add_argument(
+            "--consent",
+            required=True,
+            choices=("self", "permission", "synthetic"),
+            help="self: your own voice; permission: the speaker agreed (add --consent-note); "
+            "synthetic: a generated voice that belongs to no real person",
+        )
+        x.add_argument("--consent-note", help="who agreed, when and how")
+
+    v = vsub.add_parser("create", help="make a voice from a clip and its exact transcript")
+    v.add_argument("name")
+    v.add_argument("--audio", required=True)
+    v.add_argument("--transcript")
+    v.add_argument("--transcript-file")
+    consent_args(v)
+    v.add_argument("--force", action="store_true")
+    v = vsub.add_parser("record", help="record a reference from a microphone (PipeWire)")
+    v.add_argument("name")
+    v.add_argument("--seconds", type=float, default=12.0)
+    v.add_argument("--input", help="PipeWire source node (default: system default)")
+    v.add_argument("--passage", type=int, default=0, help="passage to read (voices passages)")
+    v.add_argument("--transcript", help="if you read your own text instead")
+    consent_args(v)
+    v.add_argument("--force", action="store_true")
+    v.add_argument("--progress", action="store_true")
+    vsub.add_parser("passages", help="texts to read aloud when recording")
+    v = vsub.add_parser("check", help="quality check of a clip without saving anything")
+    v.add_argument("--audio", required=True)
+    vsub.add_parser("list")
+    v = vsub.add_parser("show")
+    v.add_argument("name")
+    v = vsub.add_parser("preview", help="speak a sample with this voice")
+    v.add_argument("name")
+    v.add_argument("--text")
+    v.add_argument("-o", "--output")
+    v.add_argument("--seed", type=int)
+    v.add_argument("--play", action="store_true", help="play it through PipeWire")
+    v.add_argument("--keep-server", action="store_true")
+    v.add_argument("--progress", action="store_true")
+    v = vsub.add_parser("use", help="default voice for tts")
+    v.add_argument("name", nargs="?")
+    v.add_argument("--none", action="store_true")
+    v = vsub.add_parser("export", help="write a voice to a private .zip")
+    v.add_argument("name")
+    v.add_argument("-o", "--output", required=True)
+    v.add_argument("--force", action="store_true")
+    v = vsub.add_parser("import", help="add a voice from an export")
+    v.add_argument("file")
+    v.add_argument("--name")
+    consent_args(v)
+    v.add_argument("--force", action="store_true")
+    v = vsub.add_parser("delete")
+    v.add_argument("name")
+    v.add_argument("--yes", action="store_true")
+    vp.set_defaults(func=cmd_voices)
     return p
 
 
@@ -833,6 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(args, "cancelled", "cancelled", EXIT_INT)
     except Drama3Error as exc:
         return _fail(args, "drama3", str(exc), EXIT_ERR)
+    except RecordError as exc:
+        return _fail(args, "record", str(exc), EXIT_ERR)
     except (ConfigError, ValueError) as exc:
         return _fail(args, "error", str(exc), EXIT_USAGE)
     except OSError as exc:
