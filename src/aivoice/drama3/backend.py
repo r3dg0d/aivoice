@@ -80,11 +80,23 @@ def speak(
     progress: Callable[[Segment, SegmentResult | None, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     anchor: bool = True,
+    voices: dict[int, tuple[Reference, str]] | None = None,
 ) -> Speech:
+    """Speak ``text``. ``voices`` maps speaker numbers to (reference, label), e.g. a profile;
+    ``reference`` is shorthand for speaker 0. Speakers without one are anchored to their
+    first take (unless ``anchor`` is False)."""
     segs = segment(text, max_chars)
     anchors: dict[int, tuple[Reference, str]] = {}
+    given = dict(voices or {})
     if reference is not None:
-        anchors[0] = (reference, "user")
+        given.setdefault(0, (reference, "user"))
+    for spk, (given_ref, label) in given.items():
+        if not 0 <= spk <= 15:
+            raise ValueError("speakers are numbered 0 to 15")
+        # llama.cpp documents an untagged transcript as speaker 0; tag only the others
+        text = given_ref.text
+        tagged = text if spk == 0 or text.startswith("<|speaker:") else f"<|speaker:{spk}|> {text}"
+        anchors[spk] = (Reference(given_ref.audio, tagged), label)
     t0 = time.perf_counter()
     parts: list[np.ndarray] = []
     results: list[SegmentResult] = []
@@ -95,7 +107,9 @@ def speak(
         if progress:
             progress(seg, None, len(segs))
         seg_seed = None if seed is None else seed + seg.index
-        ref, ref_label = anchors.get(seg.speaker, (None, None))
+        found = anchors.get(seg.speaker)
+        ref: Reference | None = found[0] if found else None
+        ref_label: str | None = found[1] if found else None
         syn = client.synthesize(seg.text, ref, seg_seed, frame_budget(seg.text))
         if rate and syn.sample_rate != rate:
             raise Drama3Error("the server changed sample rate between segments")

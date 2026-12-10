@@ -15,7 +15,7 @@ from aivoice.download import DownloadError
 from aivoice.drama3 import catalog, store
 from aivoice.drama3.runtime import Drama3Error, find_weights
 from aivoice.resumable import fetch
-from tests.test_drama3 import write_gguf
+from tests.helpers import write_gguf
 
 SHA = "a" * 40
 
