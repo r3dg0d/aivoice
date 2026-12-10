@@ -921,6 +921,371 @@ def cmd_voices(ctx: Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---- narration studio ----------------------------------------------------------
+
+
+def _ranges(spec: str | None) -> list[str] | None:
+    if not spec:
+        return None
+    out: list[str] = []
+    for part in spec.split(","):
+        part = part.strip()
+        a, sep, b = part.partition("-")
+        if sep and a.isdigit() and b.isdigit():
+            if int(b) < int(a) or int(b) - int(a) > 10000:
+                raise ValueError(f"bad segment range {part!r}")
+            out += [str(i) for i in range(int(a), int(b) + 1)]
+        elif part:
+            out.append(part)
+    return out
+
+
+def _pairs(items: list[str] | None, what: str) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for item in items or []:
+        k, sep, v = item.partition("=")
+        if not sep or not k.isdigit() or not v:
+            raise ValueError(f"{what} must look like N=VALUE (speaker number)")
+        out[int(k)] = v
+    return out
+
+
+def _segment_line(p: Any, s: dict[str, Any]) -> str:
+    st = p.status(s)
+    mark = {"ready": " ", "stale": "~", "missing": "!"}[st]
+    take = f"take {s['selected']}/{len(s['takes'])}" if s["takes"] else "no takes"
+    d = f" [{s['direction']}]" if s["direction"] else ""
+    text = s["text"] if len(s["text"]) <= 70 else s["text"][:67] + "..."
+    return f"{mark}{p.position(s):3} spk{s['speaker']:<2} {take:12}{d} {text}"
+
+
+def _render(
+    args: argparse.Namespace, p: Any, refs: list[str] | None, mode: str
+) -> list[dict[str, Any]]:
+    from aivoice.drama3 import server
+    from aivoice.narration import project as proj
+
+    rt, w, s = _drama3()
+    if not w.can_clone:
+        raise PermissionError(
+            f"{w.mmproj.name} has no codec encoder: narration keeps voices consistent with "
+            "references, which needs an mmproj with the codec encoder (aivoice models)"
+        )
+    is_cancelled, restore = _cancellable()
+    progress = bool(getattr(args, "progress", False))
+
+    def on_wait(t: float) -> None:
+        if is_cancelled():
+            raise KeyboardInterrupt
+        _stderr_event(progress, {"event": "loading", "seconds": round(t, 1)})
+
+    def on_seg(seg: dict[str, Any], take: dict[str, Any] | None, i: int, total: int) -> None:
+        ev: dict[str, Any] = {
+            "event": "segment",
+            "position": p.position(seg),
+            "index": i,
+            "total": total,
+            "done": take is not None,
+        }
+        if take:
+            ev.update({k: take[k] for k in ("n", "duration_s", "ttfa_s", "seconds", "voice")})
+        _stderr_event(progress, ev)
+
+    try:
+        with server.session(
+            rt, w, s, keep=getattr(args, "keep_server", False), on_wait=on_wait
+        ) as (
+            client,
+            st,
+            _started,
+        ):
+            return proj.render(
+                p, client, refs, mode, getattr(args, "seed", None), on_seg, is_cancelled, st.build
+            )
+    finally:
+        restore()
+
+
+def cmd_narrate(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice.narration import export as exp
+    from aivoice.narration import loudness
+    from aivoice.narration import project as proj
+
+    a = args.ncmd
+    try:
+        if a == "new":
+            script = (
+                sys.stdin.read()
+                if args.script == "-"
+                else Path(args.script).read_text(encoding="utf-8")
+            )
+            voices = _pairs(args.voice, "--voice")
+            if 0 not in voices and not args.no_default_voice:
+                from aivoice.voices import profiles
+
+                d = profiles.default_name()
+                if d:
+                    voices[0] = d
+            p = proj.create(
+                args.name,
+                script,
+                voices,
+                _pairs(args.speaker_name, "--speaker-name"),
+                args.max_chars,
+                args.seed,
+                overwrite=args.force,
+            )
+            ctx.emit(
+                "narrate.project",
+                p.to_json(),
+                lambda: (
+                    f"created {p.name}: {len(p.segments)} segment(s); "
+                    f"render with: aivoice narrate render {p.name!r}"
+                ),
+            )
+            return EXIT_OK
+        if a == "list":
+            items = proj.all_projects()
+            ctx.emit(
+                "narrate.list",
+                {"projects": [{"name": x.name, "dir": str(x.dir), **x.summary()} for x in items]},
+                lambda: (
+                    "\n".join(
+                        f"{x.name:30} {x.summary()['segments']:4} segments  "
+                        f"{x.summary()['ready']} ready  {x.summary()['duration_s']:.0f} s"
+                        for x in items
+                    )
+                    or "no projects (aivoice narrate new)"
+                ),
+            )
+            return EXIT_OK
+        p = proj.load(args.name)
+        if a == "show":
+            ctx.emit(
+                "narrate.project",
+                p.to_json(),
+                lambda: (
+                    "\n".join(_segment_line(p, s) for s in p.segments)
+                    + "\n"
+                    + json.dumps(p.summary())
+                ),
+            )
+            return EXIT_OK
+        if a in ("render", "regen"):
+            refs: list[str] | None
+            if a == "regen":
+                if args.text is not None or args.direction is not None:
+                    proj.edit(p, args.segment, text=args.text, direction=args.direction)
+                refs, mode = [args.segment], "all"
+            else:
+                refs = _ranges(args.segments)
+                mode = "all" if args.all else ("missing" if args.missing else "pending")
+            made = _render(args, p, refs, mode)
+            p = proj.load(args.name)
+            ctx.emit(
+                "narrate.rendered",
+                {"takes": made, "summary": p.summary()},
+                lambda: (
+                    f"rendered {len(made)} take(s); "
+                    + ", ".join(f"{k} {v}" for k, v in p.summary().items())
+                ),
+            )
+            return EXIT_OK
+        if a == "edit":
+            seg, warnings = proj.edit(
+                p, args.segment, args.text, args.direction, args.speaker, args.pause
+            )
+            ctx.emit(
+                "narrate.segment",
+                {**seg, "warnings": warnings},
+                lambda: (
+                    f"segment {p.position(seg)} updated (render it again)"
+                    + "".join(f"\nwarning: {w}" for w in warnings)
+                ),
+            )
+            return EXIT_OK
+        if a == "add":
+            seg = proj.add(p, args.after, args.text, args.speaker, args.direction or "")
+            ctx.emit("narrate.segment", seg, lambda: f"added segment {args.after + 1}")
+            return EXIT_OK
+        if a == "remove":
+            if not args.yes:
+                seg = p.find(args.segment)
+                ctx.emit(
+                    "narrate.plan",
+                    {"remove": seg},
+                    lambda: (
+                        f"would remove segment {p.position(seg)} and its {len(seg['takes'])} "
+                        "take(s); re-run with --yes"
+                    ),
+                )
+                return EXIT_REFUSED
+            seg = proj.remove(p, args.segment)
+            ctx.emit("narrate.removed", {"id": seg["id"]}, lambda: "segment removed")
+            return EXIT_OK
+        if a == "select":
+            seg = proj.select(p, args.segment, args.take)
+            ctx.emit("narrate.segment", seg, lambda: f"segment uses take {args.take}")
+            return EXIT_OK
+        if a == "voice":
+            proj.set_voice(p, args.speaker, None if args.none else args.profile)
+            p = proj.load(args.name)
+            ctx.emit(
+                "narrate.voices",
+                {"voices": p.data["voices"], "summary": p.summary()},
+                lambda: (
+                    f"speaker {args.speaker}: {args.profile or 'no profile'}; "
+                    f"{p.summary()['stale']} segment(s) now need rendering"
+                ),
+            )
+            return EXIT_OK
+        if a == "anchor":
+            anc = proj.set_anchor(p, args.speaker, None if args.clear else args.segment, args.take)
+            p = proj.load(args.name)
+            ctx.emit(
+                "narrate.anchor",
+                {"anchor": anc, "summary": p.summary()},
+                lambda: (
+                    (
+                        f"speaker {args.speaker} anchored to segment {args.segment}"
+                        if anc
+                        else "anchor cleared"
+                    )
+                    + f"; {p.summary()['stale']} segment(s) now need rendering"
+                ),
+            )
+            return EXIT_OK
+        if a == "play":
+            import shutil as _sh
+            import subprocess as _sp
+
+            seg = p.find(args.segment)
+            t = p.take(seg, args.take)
+            if t is None:
+                raise ValueError("that segment has no such take")
+            player = _sh.which("pw-play")
+            if player is None:
+                raise ValueError("pw-play (PipeWire) is not available")
+            _sp.run([player, str(p.dir / t["file"])], check=False, timeout=600)  # noqa: S603
+            ctx.emit("narrate.played", {"file": str(p.dir / t["file"])}, lambda: "played")
+            return EXIT_OK
+        if a == "delete":
+            if not args.yes:
+                ctx.emit(
+                    "narrate.plan",
+                    {"delete": p.name},
+                    lambda: f"would delete project {p.name} and all its takes; re-run with --yes",
+                )
+                return EXIT_REFUSED
+            proj.delete(args.name)
+            ctx.emit("narrate.deleted", {"name": p.name}, lambda: f"deleted {p.name}")
+            return EXIT_OK
+        # export
+        out = Path(args.output).expanduser()
+        if out.exists() and not args.force:
+            raise ValueError(f"{out} exists (use --force to replace it)")
+        _stderr_event(args.progress, {"event": "assembling"})
+        audio, rate, times = proj.assemble(p, draft=args.draft)
+        _stderr_event(args.progress, {"event": "mastering"})
+        m = loudness.master(audio, rate, args.lufs, args.true_peak)
+        tool = exp.write_audio(out, m.audio, rate, args.bits, overwrite=args.force)
+        subs: dict[str, str] = {}
+        if args.srt or args.vtt:
+            labelled = [
+                (s, e, t, lab if args.subtitle_speakers else None) for s, e, t, lab in times
+            ]
+            cs = exp.cues(labelled)
+            if args.srt:
+                exp.write_text(Path(args.srt).expanduser(), exp.srt(cs), args.force)
+                subs["srt"] = str(Path(args.srt).expanduser())
+            if args.vtt:
+                exp.write_text(Path(args.vtt).expanduser(), exp.vtt(cs), args.force)
+                subs["vtt"] = str(Path(args.vtt).expanduser())
+        warnings = []
+        if abs(m.output_lufs - args.lufs) > 0.5:
+            warnings.append(
+                f"reached {m.output_lufs:.1f} LUFS, not {args.lufs:.1f}: the true-peak ceiling "
+                "limits how loud this narration can get without distortion"
+            )
+        report = {
+            "output": str(out),
+            "encoder": tool,
+            "duration_s": round(len(m.audio) / rate, 3),
+            "sample_rate": rate,
+            "bits": args.bits,
+            "target_lufs": args.lufs,
+            "ceiling_dbtp": args.true_peak,
+            "loudness": m.to_json(),
+            "subtitles": subs,
+            "draft": args.draft,
+            "warnings": warnings,
+            "attribution": "Built with Fish Audio",
+        }
+        with p.lock():
+            p.data["exports"].append(
+                {**report, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            )
+            p.save()
+        ctx.emit(
+            "narrate.exported",
+            report,
+            lambda: (
+                f"wrote {out} ({report['duration_s']:.1f} s, {m.output_lufs:.1f} LUFS, "
+                f"true peak {m.true_peak_dbtp:.1f} dBTP)"
+                + "".join(f"\n{k}: {v}" for k, v in subs.items())
+                + "".join(f"\nwarning: {w}" for w in warnings)
+            ),
+        )
+        return EXIT_OK
+    except proj.ProjectBusy as exc:
+        return _fail(args, "busy", str(exc), EXIT_REFUSED)
+    except PermissionError as exc:
+        return _fail(args, "refused", str(exc), EXIT_REFUSED)
+
+
+def cmd_jobs(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice import jobs
+
+    try:
+        if args.jcmd == "submit":
+            argv = [a for a in args.command if a != "--"]
+            st = jobs.submit(argv)
+        elif args.jcmd == "list":
+            items = jobs.list_jobs()
+            ctx.emit(
+                "jobs.list",
+                {"jobs": items},
+                lambda: (
+                    "\n".join(f"{j['id']}  {j['state']:9} {' '.join(j['argv'])}" for j in items)
+                    or "no jobs"
+                ),
+            )
+            return EXIT_OK
+        elif args.jcmd == "status":
+            st = jobs.status(args.id)
+        elif args.jcmd == "wait":
+            st = jobs.wait(args.id, args.timeout)
+        else:
+            ok = jobs.cancel(args.id)
+            ctx.emit(
+                "jobs.cancel",
+                {"id": args.id, "signalled": ok},
+                lambda: "cancelling" if ok else "not running",
+            )
+            return EXIT_OK
+    except jobs.JobError as exc:
+        return _fail(args, "job", str(exc), EXIT_USAGE)
+    ctx.emit(
+        "jobs.status",
+        st,
+        lambda: (
+            f"{st['id']}  {st['state']}  {' '.join(st['argv'])}"
+            + (f"\nprogress: {json.dumps(st['progress'])}" if st.get("progress") else "")
+        ),
+    )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aivoice", description="Local RVC voice conversion studio for Linux."
@@ -1123,6 +1488,106 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("name")
     v.add_argument("--yes", action="store_true")
     vp.set_defaults(func=cmd_voices)
+
+    np_ = sub.add_parser("narrate", help="narration studio: projects, takes, regenerate, export")
+    nsub = np_.add_subparsers(dest="ncmd", required=True)
+    n = nsub.add_parser("new", help="create a project from a script")
+    n.add_argument("name")
+    n.add_argument("--script", required=True, help="UTF-8 script ('-' for stdin)")
+    n.add_argument(
+        "--voice", action="append", metavar="N=PROFILE", help="voice profile per speaker"
+    )
+    n.add_argument("--speaker-name", action="append", metavar="N=NAME", help="label for subtitles")
+    n.add_argument("--no-default-voice", action="store_true")
+    n.add_argument("--max-chars", type=int, default=600)
+    n.add_argument("--seed", type=int, help="base seed (reproducible takes)")
+    n.add_argument("--force", action="store_true")
+    nsub.add_parser("list")
+    n = nsub.add_parser("show")
+    n.add_argument("name")
+    n = nsub.add_parser("render", help="render missing and stale segments (or --all / --segments)")
+    n.add_argument("name")
+    n.add_argument("--segments", help="e.g. 1,4-6")
+    n.add_argument("--all", action="store_true", help="new takes for every segment")
+    n.add_argument("--missing", action="store_true", help="only segments never rendered")
+    n.add_argument("--seed", type=int)
+    n.add_argument("--keep-server", action="store_true")
+    n.add_argument("--progress", action="store_true")
+    n = nsub.add_parser(
+        "regen", help="new take of one segment (optionally with new text/direction)"
+    )
+    n.add_argument("name")
+    n.add_argument("segment")
+    n.add_argument("--text")
+    n.add_argument("--direction", help="delivery for the whole line, e.g. 'quietly, with dread'")
+    n.add_argument("--seed", type=int)
+    n.add_argument("--keep-server", action="store_true")
+    n.add_argument("--progress", action="store_true")
+    n = nsub.add_parser("edit")
+    n.add_argument("name")
+    n.add_argument("segment")
+    n.add_argument("--text")
+    n.add_argument("--direction", help="'' clears it")
+    n.add_argument("--speaker", type=int)
+    n.add_argument("--pause", type=float, help="seconds of silence after the segment")
+    n = nsub.add_parser("add")
+    n.add_argument("name")
+    n.add_argument("--after", type=int, required=True, help="0 = at the start")
+    n.add_argument("--text", required=True)
+    n.add_argument("--speaker", type=int, default=0)
+    n.add_argument("--direction")
+    n = nsub.add_parser("remove")
+    n.add_argument("name")
+    n.add_argument("segment")
+    n.add_argument("--yes", action="store_true")
+    n = nsub.add_parser("select", help="use another take of a segment")
+    n.add_argument("name")
+    n.add_argument("segment")
+    n.add_argument("take", type=int)
+    n = nsub.add_parser("voice", help="assign a voice profile to a speaker")
+    n.add_argument("name")
+    n.add_argument("profile", nargs="?")
+    n.add_argument("--speaker", type=int, default=0)
+    n.add_argument("--none", action="store_true")
+    n = nsub.add_parser("anchor", help="re-cast a speaker from one of its takes")
+    n.add_argument("name")
+    n.add_argument("--speaker", type=int, required=True)
+    n.add_argument("--segment")
+    n.add_argument("--take", type=int)
+    n.add_argument("--clear", action="store_true")
+    n = nsub.add_parser("play", help="play a take through PipeWire")
+    n.add_argument("name")
+    n.add_argument("segment")
+    n.add_argument("--take", type=int)
+    n = nsub.add_parser("export", help="master and write WAV/FLAC, optional subtitles")
+    n.add_argument("name")
+    n.add_argument("-o", "--output", required=True, help=".wav or .flac")
+    n.add_argument("--lufs", type=float, default=-16.0, help="target loudness (default -16)")
+    n.add_argument("--true-peak", type=float, default=-1.0, help="ceiling in dBTP (default -1)")
+    n.add_argument("--bits", type=int, choices=(16, 24), default=24)
+    n.add_argument("--srt")
+    n.add_argument("--vtt")
+    n.add_argument("--subtitle-speakers", action="store_true", help="prefix cues with names")
+    n.add_argument("--draft", action="store_true", help="allow stale takes")
+    n.add_argument("--force", action="store_true")
+    n.add_argument("--progress", action="store_true")
+    n = nsub.add_parser("delete")
+    n.add_argument("name")
+    n.add_argument("--yes", action="store_true")
+    np_.set_defaults(func=cmd_narrate)
+
+    jp = sub.add_parser("jobs", help="background jobs: submit, list, status, wait, cancel")
+    jsub = jp.add_subparsers(dest="jcmd", required=True)
+    j = jsub.add_parser("submit", help="run a command in the background, e.g. -- narrate render P")
+    j.add_argument("command", nargs=argparse.REMAINDER)
+    jsub.add_parser("list")
+    for name in ("status", "cancel"):
+        j = jsub.add_parser(name)
+        j.add_argument("id")
+    j = jsub.add_parser("wait")
+    j.add_argument("id")
+    j.add_argument("--timeout", type=float, default=3600)
+    jp.set_defaults(func=cmd_jobs)
     return p
 
 
