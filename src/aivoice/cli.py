@@ -416,6 +416,263 @@ def cmd_drama3(ctx: Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---- TTS model manager (Drama 3) -------------------------------------------
+
+
+def _gb(n: int | None) -> str:
+    return "?" if not n else f"{n / 1e9:.1f} GB"
+
+
+def _pick_variant(variants: list[Any], name: str | None, what: str) -> Any:
+    if name is None:
+        return None
+    if name.lower() == "none":
+        return None
+    for v in variants:
+        if v.name.lower() == name.lower():
+            return v
+    names = ", ".join(v.name for v in variants) or "none"
+    raise ValueError(f"no {what} {name!r} in this repository (available: {names})")
+
+
+def _default_backbone(info: Any) -> Any:
+    for v in info.backbones:
+        if v.name == "Q4_K_M":
+            return v
+    return info.backbones[0] if info.backbones else None
+
+
+def _default_mmproj(info: Any) -> Any:
+    if not info.mmprojs:
+        return None
+    return sorted(info.mmprojs, key=lambda v: (not v.can_clone, v.size))[0]
+
+
+def cmd_models(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice.drama3 import catalog, server, store
+
+    a = args.mcmd
+    if a == "search":
+        hits = catalog.search(ctx.hf(), args.query, args.limit, include_unrelated=args.all)
+
+        def text() -> str:
+            rows = []
+            for h in hits:
+                flag = " LICENCE CONFLICT" if h["license_conflict"] else ""
+                run = "" if h["runnable"] else f" ({h['format']}, not runnable here)"
+                rows.append(f"{h['label']:9} {h['id']}{run}{flag}  [{h['downloads'] or 0} dl]")
+            return "\n".join(rows) or "no results"
+
+        ctx.emit("models.search", {"hits": hits}, text)
+        return EXIT_OK
+
+    if a == "info":
+        info = catalog.details(ctx.hf(), args.id, probe=not args.no_probe)
+        hw = catalog.probe_hardware()
+        mm = _default_mmproj(info)
+        mm_size = mm.size if mm else 0
+        estimates = {v.name: catalog.estimate(v.size, mm_size, hw) for v in info.backbones}
+        payload = {**info.to_json(), "estimates": estimates}
+
+        def text() -> str:
+            lines = [
+                f"{info.id}  [{info.label}]  revision {info.revision[:12]}",
+                f"licence: {info.license}",
+                f"base: {', '.join(info.base_models) or '-'} ({info.relation or '-'})",
+            ]
+            for v in info.backbones:
+                e = estimates[v.name]
+                lines.append(f"  backbone {v.name:10} {_gb(v.size):>9}  {e['verdict']}")
+            for v in info.mmprojs:
+                clone = {True: "can clone", False: "no cloning", None: "cloning unknown"}[
+                    v.can_clone
+                ]
+                lines.append(f"  mmproj   {v.name:30} {_gb(v.size):>9}  {clone}")
+            lines += [f"note: {n}" for n in info.notes]
+            lines.append("estimates are approximate (calibrated on one RTX 4090 measurement)")
+            return "\n".join(lines)
+
+        ctx.emit("models.info", payload, text)
+        return EXIT_OK
+
+    if a == "download":
+        info = catalog.details(ctx.hf(), args.id)
+        bb = (
+            _pick_variant(info.backbones, args.quant, "backbone quant")
+            if args.quant
+            else _default_backbone(info)
+        )
+        mm = (
+            _pick_variant(info.mmprojs, args.mmproj, "mmproj")
+            if args.mmproj
+            else _default_mmproj(info)
+        )
+        total = (bb.size if bb else 0) + (mm.size if mm else 0)
+        plan = {
+            "id": info.id,
+            "revision": info.revision,
+            "label": info.label,
+            "license": info.license,
+            "license_conflict": info.license_conflict,
+            "backbone": bb.to_json() if bb else None,
+            "mmproj": mm.to_json() if mm else None,
+            "total_bytes": total,
+            "estimate": catalog.estimate(
+                bb.size if bb else 0, mm.size if mm else 0, catalog.probe_hardware()
+            )
+            if bb
+            else None,
+            "notes": info.notes,
+        }
+        if not args.yes:
+            ctx.emit(
+                "models.plan",
+                plan,
+                lambda: (
+                    f"would download {_gb(total)} from {info.id} [{info.label}] "
+                    f"@ {info.revision[:12]}: "
+                    + ", ".join(v.name for v in (bb, mm) if v)
+                    + f"\nlicence: {info.license}\nre-run with --yes to download"
+                ),
+            )
+            return EXIT_REFUSED
+        is_cancelled, restore = _cancellable()
+        report = _progress(args.progress)
+        try:
+            pkg = store.download(
+                info,
+                bb,
+                mm,
+                allow_community=args.allow_community,
+                on_progress=report,
+                should_cancel=is_cancelled,
+            )
+        finally:
+            restore()
+        payload = {"package": pkg.to_json()}
+        if args.use:
+            payload["active"] = store.use(
+                pkg if bb else None,
+                bb.name if bb else None,
+                pkg if mm else None,
+                mm.name if mm else None,
+            )
+        ctx.emit("models.downloaded", payload, lambda: f"installed {pkg.key}")
+        return EXIT_OK
+
+    if a == "list":
+        active = store.read_active() or {}
+        active_paths = {v.get("path") for k, v in active.items() if isinstance(v, dict)}
+        pkgs = [p.to_json() for p in store.packages()]
+        for p in pkgs:
+            for f in p["files"]:
+                f["active"] = str(Path(p["dir"]) / f["path"]) in active_paths
+
+        def text() -> str:
+            lines = []
+            for p in pkgs:
+                lines.append(f"{p['key']}  [{p['label']}]  {p['license']}")
+                for f in p["files"]:
+                    star = "*" if f["active"] else " "
+                    clone = " can clone" if f.get("can_clone") else ""
+                    lines.append(
+                        f"  {star} {f['role']:8} {f['variant']:28} {_gb(f['size']):>9}{clone}"
+                    )
+            return "\n".join(lines) or "no Drama 3 models installed (aivoice models search)"
+
+        ctx.emit("models.list", {"packages": pkgs, "active": active or None}, text)
+        return EXIT_OK
+
+    if a == "use":
+        bpkg = store.find_package(args.package)
+        mpkg = store.find_package(args.mmproj_package) if args.mmproj_package else bpkg
+        has_bb = any(f.get("role") == "backbone" for f in bpkg.files)
+        active = store.use(
+            bpkg if has_bb else None,
+            args.quant,
+            mpkg if any(f.get("role") == "mmproj" for f in mpkg.files) else None,
+            args.mmproj,
+        )
+        st = server.read_state()
+        restarted = False
+        if (
+            st is not None
+            and st.owned()
+            and (st.model != active["backbone"]["path"] or st.mmproj != active["mmproj"]["path"])
+        ):
+            server.stop()
+            restarted = True
+        ctx.emit(
+            "models.active",
+            {"active": active, "server_stopped": restarted},
+            lambda: (
+                f"active: {active['backbone']['variant']} + {active['mmproj']['variant']}"
+                + (" (cloning)" if active["mmproj"].get("can_clone") else " (no cloning)")
+                + ("\nthe running server used other weights and was stopped" if restarted else "")
+            ),
+        )
+        return EXIT_OK
+
+    if a == "unload":
+        stopped = server.stop()
+        ctx.emit(
+            "models.unloaded",
+            {"stopped": stopped},
+            lambda: "model unloaded (server stopped)" if stopped else "no model was loaded",
+        )
+        return EXIT_OK
+
+    if a == "remove":
+        pkg = store.find_package(args.package)
+        size = sum(f["size"] for f in pkg.files)
+        if not args.yes:
+            ctx.emit(
+                "models.plan",
+                {"remove": pkg.to_json(), "bytes": size},
+                lambda: f"would delete {pkg.key} ({_gb(size)}) at {pkg.dir}\nre-run with --yes",
+            )
+            return EXIT_REFUSED
+        freed = store.remove(pkg)
+        ctx.emit(
+            "models.removed",
+            {"key": pkg.key, "bytes": freed},
+            lambda: f"removed {pkg.key} ({_gb(freed)})",
+        )
+        return EXIT_OK
+
+    if a == "verify":
+        chosen = [store.find_package(args.package)] if args.package else store.packages()
+        results = {p.key: store.verify(p) for p in chosen}
+        ok = all(r["ok"] for rs in results.values() for r in rs)
+
+        def text() -> str:
+            lines = []
+            for k, rs in results.items():
+                for r in rs:
+                    lines.append(
+                        f"{'ok ' if r['ok'] else 'BAD'} {k} {r['path']} {r.get('problem', '')}"
+                    )
+            return "\n".join(lines) or "nothing installed"
+
+        ctx.emit("models.verify", {"ok": ok, "results": results}, text)
+        return EXIT_OK if ok else EXIT_ERR
+
+    # import
+    prov = {
+        k: v
+        for k, v in (
+            ("source_repo", args.source_repo),
+            ("source_revision", args.source_revision),
+            ("converter", args.converter),
+            ("note", args.note),
+        )
+        if v
+    }
+    pkg = store.import_file(Path(args.file).expanduser(), args.name, prov, move=args.move)
+    ctx.emit("models.imported", {"package": pkg.to_json()}, lambda: f"imported {pkg.key}")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aivoice", description="Local RVC voice conversion studio for Linux."
@@ -511,6 +768,47 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("action", choices=("status", "start", "stop"))
     sp.add_argument("--progress", action="store_true")
     sp.set_defaults(func=cmd_drama3)
+
+    mp = sub.add_parser("models", help="Drama 3 models: search, info, download, list, use, ...")
+    msub = mp.add_subparsers(dest="mcmd", required=True)
+    m = msub.add_parser("search", help="Drama 3 repositories on Hugging Face (labelled)")
+    m.add_argument("query", nargs="?")
+    m.add_argument("--limit", type=int, default=30)
+    m.add_argument(
+        "--all", action="store_true", help="also GGUF repos that do not declare the base model"
+    )
+    m = msub.add_parser("info", help="files, quants, licence, cloning support, memory estimates")
+    m.add_argument("id")
+    m.add_argument("--no-probe", action="store_true", help="do not read mmproj headers remotely")
+    m = msub.add_parser("download", help="download a backbone quant and an mmproj (resumable)")
+    m.add_argument("id")
+    m.add_argument("--quant", help="backbone quant, e.g. Q4_K_M ('none' for mmproj only)")
+    m.add_argument("--mmproj", help="mmproj name from 'models info' ('none' to skip)")
+    m.add_argument("--allow-community", action="store_true", help="allow a community upload")
+    m.add_argument("--use", action="store_true", help="make it the active model afterwards")
+    m.add_argument("--yes", action="store_true", help="confirm the download")
+    m.add_argument("--progress", action="store_true")
+    msub.add_parser("list", help="installed packages and the active model")
+    m = msub.add_parser("use", help="choose the active backbone and mmproj")
+    m.add_argument("package", help="package key or repository id (see: models list)")
+    m.add_argument("--quant", help="backbone quant inside the package")
+    m.add_argument("--mmproj-package", help="take the mmproj from another package")
+    m.add_argument("--mmproj", help="mmproj name inside that package")
+    msub.add_parser("unload", help="free the GPU (stop the server)")
+    m = msub.add_parser("remove", help="delete an installed package")
+    m.add_argument("package")
+    m.add_argument("--yes", action="store_true")
+    m = msub.add_parser("verify", help="re-check SHA-256 of installed files")
+    m.add_argument("package", nargs="?")
+    m = msub.add_parser("import", help="add a local GGUF (e.g. an mmproj you converted)")
+    m.add_argument("file")
+    m.add_argument("--name", required=True)
+    m.add_argument("--source-repo")
+    m.add_argument("--source-revision")
+    m.add_argument("--converter")
+    m.add_argument("--note")
+    m.add_argument("--move", action="store_true", help="move instead of copy")
+    mp.set_defaults(func=cmd_models)
     return p
 
 

@@ -166,3 +166,45 @@ class HuggingFace:
             files=files,
             tags=tags,
         )
+
+
+def list_models(
+    hf: HuggingFace, params: list[tuple[str, str]]
+) -> tuple[list[dict[str, Any]], str | None]:
+    """``GET /api/models`` with arbitrary filters; returns raw entries and the next-page cursor."""
+    resp = hf._get(f"{BASE}/api/models", params)
+    data = resp.json()
+    items = [m for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
+    return items, resp.links.get("next", {}).get("url")
+
+
+def model_info(hf: HuggingFace, model_id: str) -> dict[str, Any]:
+    """``GET /api/models/{id}?blobs=true`` (files with sizes and LFS hashes, card data, gating)."""
+    if not _ID.match(model_id):
+        raise ProviderError(f"invalid Hugging Face model id {model_id!r}")
+    body: dict[str, Any] = hf._get(f"{BASE}/api/models/{model_id}", {"blobs": "true"}).json()
+    return body
+
+
+def read_prefix(url: str, nbytes: int, client: httpx.Client | None = None) -> bytes:
+    """First ``nbytes`` of a Hugging Face file via an HTTP Range request (headers only, no code)."""
+    if urlparse(url).netloc != urlparse(BASE).netloc:
+        raise ProviderError("refusing a range read outside Hugging Face")
+    c = client or httpx.Client(timeout=TIMEOUT, follow_redirects=True, max_redirects=8)
+    try:
+        with c.stream(
+            "GET", url, headers={"Range": f"bytes=0-{nbytes - 1}", "User-Agent": "aivoice"}
+        ) as resp:
+            host = (resp.url.host or "").lower()
+            if not (host == "huggingface.co" or host.endswith((".huggingface.co", ".hf.co"))):
+                raise ProviderError(f"range read redirected to unexpected host {host}")
+            if resp.status_code not in (200, 206):
+                raise ProviderError(f"Hugging Face: HTTP {resp.status_code}", resp.status_code)
+            out = b""
+            for chunk in resp.iter_bytes(1 << 16):
+                out += chunk
+                if len(out) >= nbytes:
+                    break
+            return out[:nbytes]
+    except httpx.HTTPError as exc:
+        raise ProviderError(f"Hugging Face unreachable: {type(exc).__name__}") from exc
