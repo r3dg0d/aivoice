@@ -18,6 +18,7 @@ Settings (all optional) in ``config.toml``::
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,7 @@ SERVER_BIN = "llama-server"
 _SYSTEM_LIB_DIRS = ("/run/opengl-driver/lib", "/run/current-system/sw/share/nix-ld/lib")
 DEFAULT_FIT_TARGET_MIB = 6656  # measured: the encoder mmproj and DAC decode need this headroom
 CTX_LIMIT = 4096  # the codebook tower's position limit
+_SPLIT_REST = re.compile(r"-(?!00001)\d{5}-of-\d{5}\.gguf$")  # shards after the first
 
 
 class Drama3Error(RuntimeError):
@@ -186,6 +188,18 @@ def _check_mmproj(path: Path) -> None:
 def find_weights(settings: Drama3Settings | None = None) -> Weights:
     settings = settings or Drama3Settings()
     root = weights_root()
+    if not settings.model and not settings.mmproj:
+        from aivoice.drama3.store import active_paths
+
+        active = active_paths()  # raises if the selection points at a missing file
+        if active is not None:
+            model, mmproj, clone = active
+            try:
+                quant = _check_model(model)
+                _check_mmproj(mmproj)
+            except (GGUFError, OSError) as exc:
+                raise Drama3Error(f"cannot read the active Drama 3 weights: {exc}") from exc
+            return Weights(model, mmproj, clone, quant)
     try:
         if settings.model:
             model = settings.model
@@ -202,7 +216,7 @@ def find_weights(settings: Drama3Settings | None = None) -> Weights:
             _check_mmproj(mmproj)
             clone = mmproj_can_clone(mmproj)
         else:
-            projs = sorted(root.rglob("mmproj*.gguf"))
+            projs = sorted(p for p in root.rglob("*.gguf") if "mmproj" in p.name)
             if not projs:
                 raise Drama3Error(f"no Drama 3 mmproj found under {root}")
             ranked = []
