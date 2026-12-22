@@ -18,6 +18,7 @@ from typing import Any
 from aivoice import __version__
 from aivoice.config import ConfigError, Settings, hf_token, load_settings
 from aivoice.download import DownloadError
+from aivoice.drama3.runtime import Drama3Error
 from aivoice.library import (
     Installed,
     InstallError,
@@ -254,6 +255,167 @@ def cmd_config(ctx: Ctx, args: argparse.Namespace) -> int:
 # ---- parser ----------------------------------------------------------------
 
 
+CONSENT_NOTE = (
+    "Cloning needs --consent: confirm the reference is your own voice, or a voice whose "
+    "owner agreed to this use. Imitating an identifiable person without consent is not "
+    "allowed (Fish Audio Community License IV(b))."
+)
+
+
+def _drama3() -> tuple[Any, Any, Any]:
+    from aivoice.drama3.runtime import find_runtime, find_weights, load_drama3_settings
+
+    s = load_drama3_settings()
+    return find_runtime(s), find_weights(s), s
+
+
+def _stderr_event(enabled: bool, obj: dict[str, Any]) -> None:
+    if enabled:
+        print(json.dumps(obj), file=sys.stderr, flush=True)
+
+
+def cmd_tts(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice.audio_out import write_wav
+    from aivoice.drama3 import server
+    from aivoice.drama3.backend import ATTRIBUTION, BACKEND, LICENSE_NAME, speak
+    from aivoice.drama3.client import Reference
+
+    if args.backend != BACKEND:
+        raise ValueError(f"unknown backend {args.backend!r} (available: {BACKEND})")
+    if args.text is not None:
+        text = args.text
+    elif args.script == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(args.script).read_text(encoding="utf-8")
+    out = Path(args.output).expanduser()
+    if out.exists() and not args.force:
+        raise ValueError(f"{out} exists (use --force to replace it)")
+    reference = None
+    if args.ref:
+        if not args.consent:
+            return _fail(args, "consent", CONSENT_NOTE, EXIT_REFUSED)
+        ref_text = args.ref_text
+        if args.ref_text_file:
+            ref_text = Path(args.ref_text_file).read_text(encoding="utf-8")
+        if not ref_text:
+            raise ValueError("--ref needs --ref-text or --ref-text-file (the exact transcript)")
+        reference = Reference.load(Path(args.ref).expanduser(), ref_text)
+    rt, w, s = _drama3()
+    if reference is not None and not w.can_clone:
+        return _fail(
+            args,
+            "refused",
+            f"{w.mmproj.name} has no codec encoder, so it cannot clone a voice; "
+            "install an mmproj converted with the codec encoder",
+            EXIT_REFUSED,
+        )
+    is_cancelled, restore = _cancellable()
+
+    def on_wait(t: float) -> None:
+        if is_cancelled():
+            raise KeyboardInterrupt
+        _stderr_event(args.progress, {"event": "loading", "seconds": round(t, 1)})
+
+    def on_progress(seg: Any, res: Any, total: int) -> None:
+        ev = {"event": "segment", "index": seg.index, "total": total, "done": res is not None}
+        if res is not None:
+            ev.update(res.to_json())
+        _stderr_event(args.progress, ev)
+
+    try:
+        with server.session(rt, w, s, keep=args.keep_server, on_wait=on_wait) as (
+            client,
+            st,
+            started,
+        ):
+            speech = speak(
+                client,
+                text,
+                reference,
+                args.seed,
+                args.max_chars,
+                on_progress,
+                is_cancelled,
+                anchor=not args.no_anchor,
+            )
+    finally:
+        restore()
+    write_wav(out, speech.audio, speech.sample_rate, args.bits, overwrite=args.force)
+    payload = {
+        "output": str(out),
+        "backend": BACKEND,
+        "model": {"path": st.model, "mmproj": st.mmproj, "build": st.build},
+        "cloned": reference is not None,
+        "seed": args.seed,
+        "sample_rate": speech.sample_rate,
+        "bits": args.bits,
+        "duration_s": round(speech.duration_s, 3),
+        "seconds": round(speech.seconds, 3),
+        "server_started": started,
+        "segments": [r.to_json() for r in speech.segments],
+        "license": LICENSE_NAME,
+        "attribution": ATTRIBUTION,
+    }
+    ctx.emit(
+        "tts",
+        payload,
+        lambda: (
+            f"wrote {out} ({speech.duration_s:.1f} s, {len(speech.segments)} segment(s), "
+            f"{speech.seconds:.1f} s to generate)\n{ATTRIBUTION} - {LICENSE_NAME}"
+        ),
+    )
+    return EXIT_OK
+
+
+def cmd_drama3(ctx: Ctx, args: argparse.Namespace) -> int:
+    from aivoice.drama3 import server
+
+    if args.action == "status":
+        info: dict[str, Any] = {"server": server.status()}
+        try:
+            rt, w, _s = _drama3()
+            info["runtime"] = rt.describe()
+            info["weights"] = w.describe()
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            info["problem"] = str(exc)
+        srv = info["server"]
+        ctx.emit(
+            "drama3.status",
+            info,
+            lambda: "\n".join(
+                [
+                    f"server:  {'running pid ' + str(srv['pid']) if srv['running'] else 'stopped'}",
+                    f"model:   {info.get('weights', {}).get('model', '-')}",
+                    f"mmproj:  {info.get('weights', {}).get('mmproj', '-')} "
+                    f"(cloning {'yes' if info.get('weights', {}).get('can_clone') else 'no'})",
+                    f"runtime: {info.get('runtime', {}).get('server', '-')}",
+                ]
+                + ([f"problem: {info['problem']}"] if "problem" in info else [])
+            ),
+        )
+        return EXIT_OK
+    if args.action == "start":
+        rt, w, s = _drama3()
+        st = server.start(
+            rt,
+            w,
+            s,
+            on_wait=lambda t: _stderr_event(
+                args.progress, {"event": "loading", "seconds": round(t, 1)}
+            ),
+        )
+        ctx.emit("drama3.server", st.to_json(), lambda: f"Drama 3 server running (pid {st.pid})")
+        return EXIT_OK
+    stopped = server.stop()
+    ctx.emit(
+        "drama3.server",
+        {"stopped": stopped},
+        lambda: "stopped" if stopped else "no Drama 3 server was running",
+    )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aivoice", description="Local RVC voice conversion studio for Linux."
@@ -317,6 +479,38 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_delete)
     sp = sub.add_parser("config")
     sp.set_defaults(func=cmd_config)
+
+    sp = sub.add_parser("tts", help="text to speech (local Fish Audio Drama 3)")
+    src = sp.add_mutually_exclusive_group(required=True)
+    src.add_argument("--text", help="text to speak")
+    src.add_argument("--script", help="UTF-8 text file to speak ('-' for stdin)")
+    sp.add_argument("--backend", default="drama3-local")
+    sp.add_argument("-o", "--output", required=True, help="output .wav")
+    sp.add_argument("--ref", help="reference clip to clone (wav/mp3, first 30 s used)")
+    sp.add_argument("--ref-text", help="exact transcript of --ref")
+    sp.add_argument("--ref-text-file", help="file with the exact transcript of --ref")
+    sp.add_argument(
+        "--consent", action="store_true", help="the voice is yours or used with its owner's consent"
+    )
+    sp.add_argument("--seed", type=int, help="fixed seed for reproducible output")
+    sp.add_argument("--max-chars", type=int, default=600, help="segment size (50-600 characters)")
+    sp.add_argument(
+        "--no-anchor",
+        action="store_true",
+        help="do not reuse each speaker's first take as its voice reference",
+    )
+    sp.add_argument("--bits", type=int, choices=(16, 24), default=16)
+    sp.add_argument("--force", action="store_true", help="replace an existing output file")
+    sp.add_argument(
+        "--keep-server", action="store_true", help="leave the server running afterwards"
+    )
+    sp.add_argument("--progress", action="store_true", help="JSON progress events on stderr")
+    sp.set_defaults(func=cmd_tts)
+
+    sp = sub.add_parser("drama3", help="local Drama 3 server: status, start, stop")
+    sp.add_argument("action", choices=("status", "start", "stop"))
+    sp.add_argument("--progress", action="store_true")
+    sp.set_defaults(func=cmd_drama3)
     return p
 
 
@@ -337,6 +531,10 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(args, "refused", str(exc), EXIT_REFUSED)
     except ProviderError as exc:
         return _fail(args, "provider", str(exc), EXIT_PROVIDER)
+    except KeyboardInterrupt:
+        return _fail(args, "cancelled", "cancelled", EXIT_INT)
+    except Drama3Error as exc:
+        return _fail(args, "drama3", str(exc), EXIT_ERR)
     except (ConfigError, ValueError) as exc:
         return _fail(args, "error", str(exc), EXIT_USAGE)
     except OSError as exc:

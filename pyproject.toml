@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "aivoice"
 version = "0.0.1"
-description = "Local RVC voice conversion studio for Linux: safe model management, PipeWire routing, CUDA inference, Quickshell UI."
+description = "Local voice studio for Linux: RVC voice conversion and Fish Audio Drama 3 TTS, safe model management, PipeWire routing, Quickshell UI."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
