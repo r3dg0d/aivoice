@@ -114,6 +114,33 @@ aivoice models list | verify | unload | remove <package> --yes
   it rather than substituting another model; `models use` stops a running
   server that still has other weights loaded.
 
+Voice profiles keep a prepared reference, its exact transcript and a
+consent record, so a voice can be reused without repeating the clip:
+
+```sh
+aivoice voices passages                      # texts to read aloud
+aivoice voices record "My voice" --passage 0 --consent self
+aivoice voices create "Narrator" --audio clip.wav --transcript-file clip.txt --consent self
+aivoice voices check --audio clip.wav        # quality check, saves nothing
+aivoice voices preview "My voice" --play
+aivoice voices use "My voice"                # default narrator for `aivoice tts`
+aivoice tts --script story.txt -o story.wav --voice "1=Narrator"   # voice per speaker
+aivoice voices export "My voice" -o my-voice.zip   |   import   |   delete --yes
+```
+
+- **Consent is recorded** with every profile: `self` (your own voice),
+  `permission` (the speaker agreed; `--consent-note` says who and how) or
+  `synthetic` (a generated voice that belongs to no one). Imports need a
+  fresh confirmation; the history is kept.
+- **Private by default:** profiles live in `~/.local/share/aivoice/voices`
+  (0700, files 0600) and never leave the machine unless you export them.
+- **Reference checks:** only leading/trailing silence is trimmed (the
+  transcript stays exact), loudness is normalised, and short, long, noisy,
+  clipped or low-rate clips get a warning. 3-30 s is accepted; 8-12 s is
+  recommended. Measured on the 4090: each second of reference adds about
+  0.35 s before the first audio (1.9 s at 2.8 s, 4.4 s at 10 s), and the 10 s
+  reference gave the closest clone.
+
 - **Private server.** `llama-server` listens only on a UNIX socket in a
   0700 runtime directory (no TCP port), runs with `--offline` and no web UI,
   and aivoice only ever stops the exact process it started (PID, kernel start
