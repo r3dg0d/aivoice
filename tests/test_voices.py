@@ -198,7 +198,8 @@ def test_record_with_fake_pipewire(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     x = record.record(4.0, on_level=lambda t, db: levels.append(db))
     assert len(x) == 4 * RATE and levels and max(levels) > -20
     stop_after = iter(range(1000))
-    x = record.record(10.0, should_stop=lambda: next(stop_after) > 40)
+    # one read returns 0.1 to 0.37 s of audio, so 16 reads are 1.6 to 5.9 s
+    x = record.record(10.0, should_stop=lambda: next(stop_after) > 15)
     assert 0 < len(x) < 10 * RATE
     with pytest.raises(record.RecordError):
         record.record(1.0)
