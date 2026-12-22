@@ -4,7 +4,8 @@ Serves /health, /props and /tts (float32 PCM, streamed in chunks) on the
 UNIX socket given with ``--host``. Every /tts request body is appended to
 ``$FAKE_LLAMA_LOG`` so tests can inspect what the client sent.
 Behaviour switches (environment): FAKE_LLAMA_FAIL=1 exits during "loading";
-FAKE_LLAMA_MODEL overrides the reported model path.
+FAKE_LLAMA_MODEL overrides the reported model path; FAKE_LLAMA_DELAY sleeps per
+/tts request.
 """
 
 from __future__ import annotations
@@ -61,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         with open(os.environ["FAKE_LLAMA_LOG"], "a") as fh:
             fh.write(json.dumps(body) + "\n")
         text = body.get("input", "")
+        if os.environ.get("FAKE_LLAMA_DELAY"):
+            time.sleep(float(os.environ["FAKE_LLAMA_DELAY"]))
         if "FAIL" in text:
             self._json(400, {"error": {"message": "bad input"}})
             return

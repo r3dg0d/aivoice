@@ -141,6 +141,55 @@ aivoice voices export "My voice" -o my-voice.zip   |   import   |   delete --yes
   0.35 s before the first audio (1.9 s at 2.8 s, 4.4 s at 10 s), and the 10 s
   reference gave the closest clone.
 
+### Narration studio
+
+```sh
+aivoice narrate new "Chapter 1" --script ch1.txt --voice "1=Mira" --speaker-name 0=Narrator --seed 7
+aivoice jobs submit -- narrate render "Chapter 1"     # long renders in the background
+aivoice jobs status <id>   |   jobs wait <id>   |   jobs cancel <id>
+aivoice narrate show "Chapter 1"                     # segments: ready / ~stale / !missing
+aivoice narrate regen "Chapter 1" 12 --direction "quietly, with dread"
+aivoice narrate edit "Chapter 1" 7 --text "New line [sighs] here."  # then: narrate render
+aivoice narrate select "Chapter 1" 12 1              # go back to an earlier take
+aivoice narrate anchor "Chapter 1" --speaker 0 --segment 3   # re-cast a voice from a take
+aivoice narrate export "Chapter 1" -o ch1.flac --lufs -16 --true-peak -1 --srt ch1.srt --vtt ch1.vtt
+```
+
+- **Takes are kept.** Every render of a segment is a take; one is selected.
+  Only what changed is rendered again: a take is stale when its text,
+  direction, speaker or voice changed since it was made.
+- **Consistent voices across sessions:** a speaker uses its voice profile,
+  or else its first take becomes the speaker's anchor (re-cast it from any
+  take with `narrate anchor`). Shorter anchors start faster (about 0.35 s of
+  waiting per second of anchor); 8-12 s is a good length.
+- **Direction** uses the forms documented in the Drama 3 technical report:
+  point tags (`[sighs]`, `[laughs]`, `[pause]`, `[clears throat]` ... where
+  the event should happen), scoped tags (`<whisper>...</whisper>`,
+  `<slow>`, `<emphasis>`), and a per-segment `--direction` applied as a style
+  prefix. The wording is free natural language. Measured on the 4090: a
+  "raising his voice" direction made a line 11.6 dB louder and raised its
+  pitch from 223 to 319 Hz; a `<whisper>` span came out unvoiced. Relative
+  notes ("happier versus previous") need earlier takes in context, which the
+  llama.cpp runtime does not support, so aivoice refuses them.
+- **Mastering:** loudness to a target (ITU-R BS.1770 / EBU R128 integrated
+  loudness; -16 LUFS by default, -14 for YouTube, -23 for broadcast) and a
+  look-ahead true-peak limiter (-1 dBTP by default). Measurements match
+  ffmpeg's `ebur128` within 0.1 LU. FLAC needs `flac` or `ffmpeg`.
+- **Subtitles** (SRT, WebVTT): segment boundaries are exact; cues inside a
+  long segment are timed by character count (approximate). Direction tags
+  are removed; `--subtitle-speakers` prefixes cues with speaker names.
+
+### Using aivoice from other programs (FilmCraft and similar)
+
+Every command takes `--json` and prints one JSON object on stdout (`kind`
+names the result; errors are `aivoice.error` with a `code`), and `--progress`
+prints JSON events on stderr. Exit codes: 0 ok, 1 error, 2 usage, 3 refused
+or needs confirmation, 4 provider/network, 130 cancelled. Long work runs as
+a job: `aivoice --json jobs submit -- narrate render P` returns an id;
+`jobs status` reports progress and, when done, the command's JSON result.
+Python callers can use `aivoice.drama3.backend.speak()` and
+`aivoice.narration.project` directly. Everything stays on this machine.
+
 - **Private server.** `llama-server` listens only on a UNIX socket in a
   0700 runtime directory (no TCP port), runs with `--offline` and no web UI,
   and aivoice only ever stops the exact process it started (PID, kernel start
