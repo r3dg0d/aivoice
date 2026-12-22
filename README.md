@@ -209,11 +209,11 @@ aivoice live --input <microphone> --voice "My voice"     # Ctrl-C stops
 
 Drama 3 has no speech-to-speech mode. `aivoice live` is a cascade: when you pause, your words
 are recognised and Drama 3 says them into a virtual microphone ("AI Voice microphone") that
-other applications can select. Expect a delay of seconds, and only the *words* carry over: your
+other applications can select. Expect one to three seconds of delay, and only the *words* carry over: your
 timing, emotion, laughter and accent do not. Recognition mistakes are spoken as heard.
 
-- Measured on the 4090 from the end of speech to the first sound out: 1.6-2.2 s without a voice
-  reference, 2.4-2.6 s with a 4 s one (independent recording of the virtual microphone; the
+- Measured on the 4090 from the end of speech to the first sound out: 1.1-1.4 s without a voice
+  reference, 2.4-2.5 s with a 4 s one (independent recording of the virtual microphone; the
   0.5 s pause that ends an utterance is included). Each extra second of reference adds about
   0.35 s, so use a short voice for live.
 - Audio is processed in memory on this computer and never saved. The microphone is released and
@@ -253,7 +253,10 @@ Python callers can use `aivoice.drama3.backend.speak()` and
 Measured on an RTX 4090 with the Q4_K_M GGUF (experts partly in RAM via
 `--fit`, about 7 GB of VRAM already used by the desktop): about 54 frames/s,
 RTF about 0.5 without a reference, warm time to first audio 0.8 s
-(4.3 s with a 10 s reference), peak VRAM about 22 GB of 24 GB, model load 4-9 s.
+(4.3 s with a 10 s reference), peak VRAM about 22 GB of 24 GB, model load 4-9 s
+when the file is already in memory, about 26 s from disk. When enough RAM is free, the experts
+that do not fit on the GPU are read up front (`--load-mode none`): the first sentence after a
+cold start then takes 5 s instead of 55 s, and warm first audio drops to 0.6 s.
 
 Drama 3 is licensed under the **Fish Audio Community License v1.0**:
 commercial use is allowed while your annual revenue is under USD 500,000;

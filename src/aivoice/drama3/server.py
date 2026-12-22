@@ -16,7 +16,6 @@ import contextlib
 import os
 import signal
 import subprocess
-import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -147,6 +146,23 @@ def server_args(rt: Runtime, w: Weights, s: Drama3Settings, socket: Path) -> lis
     ]
 
 
+def load_mode(w: Weights, s: Drama3Settings) -> str:
+    """``none`` reads the experts that stay in RAM up front; ``mmap`` pages them in on use.
+
+    Measured from a cold disk cache (RTX 4090, Q4_K_M, ~9.5 GB of experts in RAM): with mmap
+    the first sentence took 55 s after a 20 s load, with ``none`` 5.4 s after 26 s. It needs
+    that much free RAM, so memory-mapping stays the fallback.
+    """
+    from aivoice.drama3.catalog import estimate, probe_hardware
+
+    hw = probe_hardware()
+    est = estimate(w.model.stat().st_size, w.mmproj.stat().st_size, hw, s.fit_target_mib)
+    in_ram = est.get("experts_in_ram_gb")
+    if in_ram is None or hw.ram_available is None:
+        return "mmap"
+    return "none" if hw.ram_available / 1e9 >= in_ram + 5 else "mmap"
+
+
 def status() -> dict[str, Any]:
     st = read_state()
     if st is None:
@@ -170,16 +186,6 @@ def _tail(path: Path, n: int = 12) -> str:
         return ""
     keep = [ln for ln in lines if " E " in ln or "error" in ln.lower()] or lines
     return "\n".join(keep[-n:])
-
-
-def _read_ahead(path: Path) -> None:
-    """Ask the kernel to load the model file sequentially (llama.cpp's mmap faults are slow)."""
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
-        finally:
-            os.close(fd)
 
 
 def _wait_ready(
@@ -224,11 +230,9 @@ def start(
     sock.unlink(missing_ok=True)
     log = log_path()
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    if os.environ.get("AIVOICE_NO_READAHEAD") is None:
-        threading.Thread(target=_read_ahead, args=(w.model,), daemon=True).start()
     try:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            server_args(rt, w, s, sock),
+            [*server_args(rt, w, s, sock), "--load-mode", load_mode(w, s)],
             stdin=subprocess.DEVNULL,
             stdout=fd,
             stderr=fd,
