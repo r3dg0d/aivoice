@@ -28,10 +28,12 @@ from aivoice.storage import cache_dir, private_dir, read_json, write_json
 ALLOWED = {
     ("narrate", "render"),
     ("narrate", "regen"),
+    ("narrate", "check"),
     ("narrate", "export"),
     ("tts",),
     ("voices", "preview"),
     ("models", "download"),
+    ("asr", "install"),
 }
 KEEP_DAYS = 7
 

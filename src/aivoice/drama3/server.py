@@ -16,6 +16,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -171,6 +172,34 @@ def _tail(path: Path, n: int = 12) -> str:
     return "\n".join(keep[-n:])
 
 
+def _read_ahead(path: Path) -> None:
+    """Ask the kernel to load the model file sequentially (llama.cpp's mmap faults are slow)."""
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+        finally:
+            os.close(fd)
+
+
+def _wait_ready(
+    sock: Path,
+    alive: Callable[[], bool],
+    timeout_s: float,
+    on_wait: Callable[[float], None] | None,
+) -> None:
+    client = Drama3Client(sock)
+    t0 = time.monotonic()
+    while not (sock.exists() and client.health()):
+        if not alive():
+            raise Drama3Error(f"llama-server stopped while loading:\n{_tail(log_path())}")
+        if time.monotonic() - t0 > timeout_s:
+            raise Drama3Error(f"llama-server did not become ready in {timeout_s:.0f} s")
+        if on_wait:
+            on_wait(time.monotonic() - t0)
+        time.sleep(0.25)
+
+
 def start(
     rt: Runtime,
     w: Weights,
@@ -183,6 +212,8 @@ def start(
     if current is not None:
         if current.owned():
             if current.model == str(w.model) and current.mmproj == str(w.mmproj):
+                # it may still be loading (started by another command)
+                _wait_ready(Path(current.socket), current.owned, timeout_s, on_wait)
                 return current
             raise Drama3Error(
                 "a Drama 3 server with different weights is running; stop it first "
@@ -193,6 +224,8 @@ def start(
     sock.unlink(missing_ok=True)
     log = log_path()
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    if os.environ.get("AIVOICE_NO_READAHEAD") is None:
+        threading.Thread(target=_read_ahead, args=(w.model,), daemon=True).start()
     try:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
             server_args(rt, w, s, sock),
@@ -205,45 +238,37 @@ def start(
         )
     finally:
         os.close(fd)
-    start_time = None
-    for _ in range(50):
-        start_time = _proc_start(proc.pid)
-        if start_time is not None:
-            break
-        time.sleep(0.01)
-    if start_time is None:
-        raise Drama3Error(f"llama-server exited immediately:\n{_tail(log)}")
-    st = ServerState(
-        pid=proc.pid,
-        start_time=start_time,
-        server=str(rt.server),
-        socket=str(sock),
-        model=str(w.model),
-        mmproj=str(w.mmproj),
-        can_clone=w.can_clone,
-        started_at=time.time(),
-    )
-    write_json(_state_path(), st.to_json())
-    client = Drama3Client(sock)
-    t0 = time.monotonic()
-    try:
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                raise Drama3Error(f"llama-server stopped while loading (exit {rc}):\n{_tail(log)}")
-            if sock.exists() and client.health():
+    start_time: int | None = None
+    try:  # from here on, any interruption must not leave the server behind
+        for _ in range(50):
+            start_time = _proc_start(proc.pid)
+            if start_time is not None:
                 break
-            if time.monotonic() - t0 > timeout_s:
-                raise Drama3Error(f"llama-server did not become ready in {timeout_s:.0f} s")
-            if on_wait:
-                on_wait(time.monotonic() - t0)
-            time.sleep(0.25)
-        props = client.props()
+            time.sleep(0.01)
+        if start_time is None:
+            raise Drama3Error(f"llama-server exited immediately:\n{_tail(log)}")
+        st = ServerState(
+            pid=proc.pid,
+            start_time=start_time,
+            server=str(rt.server),
+            socket=str(sock),
+            model=str(w.model),
+            mmproj=str(w.mmproj),
+            can_clone=w.can_clone,
+            started_at=time.time(),
+        )
+        write_json(_state_path(), st.to_json())
+        _wait_ready(sock, lambda: proc.poll() is None, timeout_s, on_wait)
+        props = Drama3Client(sock).props()
         _verify_props(props, w)
         st.build = props.get("build_info")
         write_json(_state_path(), st.to_json())
     except BaseException:
-        _terminate(proc.pid, start_time, st)
+        proc.terminate()  # our own child, not yet reaped: the PID cannot have been reused
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
         _clear_state()
         raise
     return st

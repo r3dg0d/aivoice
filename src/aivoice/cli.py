@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +19,8 @@ from types import FrameType
 from typing import Any
 
 from aivoice import __version__
+from aivoice.asr import ASRError
+from aivoice.audio.devices import DeviceError
 from aivoice.config import ConfigError, Settings, hf_token, load_settings
 from aivoice.download import DownloadError
 from aivoice.drama3.runtime import Drama3Error
@@ -29,6 +32,7 @@ from aivoice.library import (
     install_remote,
     install_url,
 )
+from aivoice.live import LiveError
 from aivoice.providers.hf import HuggingFace, ProviderError
 from aivoice.voices.record import RecordError
 
@@ -1091,6 +1095,10 @@ def cmd_narrate(ctx: Ctx, args: argparse.Namespace) -> int:
                 ),
             )
             return EXIT_OK
+        if a == "check":
+            from aivoice.cli_speech import check_project
+
+            return check_project(ctx, args, p)
         if a == "edit":
             seg, warnings = proj.edit(
                 p, args.segment, args.text, args.direction, args.speaker, args.pause
@@ -1361,6 +1369,14 @@ def cmd_doctor(ctx: Ctx, args: argparse.Namespace) -> int:
         tools["pw-record"],
         "pw-record (PipeWire)" if tools["pw-record"] else "pw-record missing",
     )
+    from aivoice import asr
+
+    info["asr"] = asr.status()
+    check(
+        "speech check",
+        info["asr"]["ready"] or None,
+        "ready" if info["asr"]["ready"] else "optional: aivoice asr install",
+    )
     info["checks"] = checks
     info["license"] = "Fish Audio Community License v1.0"
     info["attribution"] = "Built with Fish Audio"
@@ -1610,6 +1626,10 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--seed", type=int)
     n.add_argument("--keep-server", action="store_true")
     n.add_argument("--progress", action="store_true")
+    n = nsub.add_parser("check", help="listen to the takes and flag words that differ")
+    n.add_argument("name")
+    n.add_argument("--segments", help="e.g. 1,4-6")
+    n.add_argument("--progress", action="store_true")
     n = nsub.add_parser("edit")
     n.add_argument("name")
     n.add_argument("segment")
@@ -1676,6 +1696,10 @@ def build_parser() -> argparse.ArgumentParser:
     j.add_argument("--timeout", type=float, default=3600)
     jp.set_defaults(func=cmd_jobs)
 
+    from aivoice.cli_speech import add_parsers
+
+    add_parsers(sub)
+
     dp = sub.add_parser("doctor", help="local health report (runtime, weights, GPU, tools)")
     dp.set_defaults(func=cmd_doctor)
     return p
@@ -1683,6 +1707,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    def on_term(_s: int, _f: FrameType | None) -> None:
+        raise KeyboardInterrupt  # unwind, so a model server started here is stopped too
+
+    in_main = threading.current_thread() is threading.main_thread()
+    old = signal.signal(signal.SIGTERM, on_term) if in_main else None
+    try:
+        return _run(args)
+    finally:
+        if in_main:
+            signal.signal(signal.SIGTERM, old)
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         ctx = Ctx(args)
         rc: int = args.func(ctx, args)
@@ -1704,6 +1742,8 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(args, "drama3", str(exc), EXIT_ERR)
     except RecordError as exc:
         return _fail(args, "record", str(exc), EXIT_ERR)
+    except (ASRError, LiveError, DeviceError) as exc:
+        return _fail(args, "speech", str(exc), EXIT_ERR)
     except (ConfigError, ValueError) as exc:
         return _fail(args, "error", str(exc), EXIT_USAGE)
     except OSError as exc:
