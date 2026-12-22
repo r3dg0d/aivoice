@@ -1286,6 +1286,93 @@ def cmd_jobs(ctx: Ctx, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _mark(ok: bool | None) -> str:
+    return "--  " if ok is None else ("ok  " if ok else "FAIL")
+
+
+def cmd_doctor(ctx: Ctx, args: argparse.Namespace) -> int:
+    """Local health report: runtime, weights, server, hardware, tools. No network."""
+    import shutil as _sh
+
+    from aivoice.drama3 import catalog, server
+    from aivoice.drama3.runtime import find_runtime, find_weights, load_drama3_settings
+    from aivoice.storage import data_dir
+
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool | None, detail: str) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+
+    info: dict[str, Any] = {}
+    try:
+        s = load_drama3_settings()
+        rt = find_runtime(s)
+        info["runtime"] = rt.describe()
+        check("runtime", True, str(rt.server))
+    except Exception as exc:  # noqa: BLE001 - reported
+        s = None
+        check("runtime", False, str(exc))
+    weights = None
+    try:
+        weights = find_weights(s)
+        info["weights"] = weights.describe()
+        check("weights", True, f"{weights.model.name} + {weights.mmproj.name}")
+        check(
+            "voice cloning",
+            weights.can_clone,
+            "mmproj has the codec encoder"
+            if weights.can_clone
+            else "mmproj has no codec encoder (cloning, voices and narration anchors unavailable)",
+        )
+    except Exception as exc:  # noqa: BLE001 - reported
+        check("weights", False, str(exc))
+    srv = server.status()
+    info["server"] = srv
+    check(
+        "server",
+        None,
+        "running (model loaded)" if srv.get("running") else "stopped (loads on demand)",
+    )
+    hw = catalog.probe_hardware()
+    info["hardware"] = {
+        "gpu": hw.gpu,
+        "vram_total_gb": round(hw.vram_total / 1e9, 2) if hw.vram_total else None,
+        "vram_free_gb": round(hw.vram_free / 1e9, 2) if hw.vram_free else None,
+        "ram_total_gb": round(hw.ram_total / 1e9, 2) if hw.ram_total else None,
+        "ram_available_gb": round(hw.ram_available / 1e9, 2) if hw.ram_available else None,
+    }
+    check("gpu", hw.gpu is not None, hw.gpu or "no NVIDIA GPU detected")
+    if weights is not None and not srv.get("running"):
+        est = catalog.estimate(weights.model.stat().st_size, weights.mmproj.stat().st_size, hw)
+        info["estimate"] = est
+        check("memory", est.get("fits"), str(est.get("verdict")))
+    free = _sh.disk_usage(data_dir() if data_dir().exists() else Path.home()).free
+    info["disk_free_gb"] = round(free / 1e9, 1)
+    check("disk", free > 5e9, f"{free / 1e9:.0f} GB free for models and projects")
+    tools = {t: _sh.which(t) is not None for t in ("ffmpeg", "flac", "pw-record", "pw-play")}
+    info["tools"] = tools
+    check(
+        "flac export",
+        tools["flac"] or tools["ffmpeg"],
+        "flac or ffmpeg" if (tools["flac"] or tools["ffmpeg"]) else "install flac or ffmpeg",
+    )
+    check(
+        "recording",
+        tools["pw-record"],
+        "pw-record (PipeWire)" if tools["pw-record"] else "pw-record missing",
+    )
+    info["checks"] = checks
+    info["license"] = "Fish Audio Community License v1.0"
+    info["attribution"] = "Built with Fish Audio"
+    ok = all(c["ok"] is not False for c in checks if c["name"] in ("runtime", "weights"))
+    ctx.emit(
+        "doctor",
+        {"ok": ok, **info},
+        lambda: "\n".join(f"{_mark(c['ok'])} {c['name']:14} {c['detail']}" for c in checks),
+    )
+    return EXIT_OK if ok else EXIT_ERR
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aivoice", description="Local RVC voice conversion studio for Linux."
@@ -1588,6 +1675,9 @@ def build_parser() -> argparse.ArgumentParser:
     j.add_argument("id")
     j.add_argument("--timeout", type=float, default=3600)
     jp.set_defaults(func=cmd_jobs)
+
+    dp = sub.add_parser("doctor", help="local health report (runtime, weights, GPU, tools)")
+    dp.set_defaults(func=cmd_doctor)
     return p
 
 

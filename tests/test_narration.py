@@ -349,3 +349,11 @@ def test_job_lost_state(env: Path) -> None:
     )
     assert jobs.status(d.name)["state"] == "lost"
     assert jobs.cancel(d.name) is False
+
+
+def test_doctor_reports_local_state(env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rc, doc = run_json(["doctor"], capsys)
+    assert rc == 0 and doc["kind"] == "aivoice.doctor" and doc["ok"]
+    names = {c["name"]: c for c in doc["checks"]}
+    assert names["runtime"]["ok"] and names["weights"]["ok"] and names["voice cloning"]["ok"]
+    assert doc["server"]["running"] is False and doc["attribution"] == "Built with Fish Audio"

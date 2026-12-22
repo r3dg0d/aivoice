@@ -27,6 +27,7 @@ from aivoice.storage import cache_dir, private_dir, read_json, write_json
 
 ALLOWED = {
     ("narrate", "render"),
+    ("narrate", "regen"),
     ("narrate", "export"),
     ("tts",),
     ("voices", "preview"),
