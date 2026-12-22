@@ -186,7 +186,8 @@ def normalise(x: np.ndarray, speech_dbfs: float) -> np.ndarray:
     peak = float(np.abs(y).max()) if y.size else 0.0
     if peak > PEAK_CEILING:
         y = y * (PEAK_CEILING / peak)
-    return y.astype(np.float32)
+    out: np.ndarray = y.astype(np.float32)
+    return out
 
 
 def prepare(x: np.ndarray, source_rate: int = RATE) -> tuple[np.ndarray, Analysis]:
