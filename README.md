@@ -85,6 +85,35 @@ aivoice drama3 start   # keep the model loaded between calls (otherwise each cal
 aivoice drama3 stop
 ```
 
+Models are managed with `aivoice models`:
+
+```sh
+aivoice models search                         # labelled: official / llama.cpp / community
+aivoice models info ggml-org/drama-3-GGUF     # quants, sizes, licence, cloning, VRAM/RAM estimate
+aivoice models download ggml-org/drama-3-GGUF --quant Q4_K_M --yes --use
+aivoice models import mmproj-enc.gguf --name drama3-codec-encoder --source-repo fishaudio/drama-3
+aivoice models use ggml-org --mmproj-package local--drama3-codec-encoder
+aivoice models list | verify | unload | remove <package> --yes
+```
+
+- **Who published it** is shown on every result: `official` (Fish Audio),
+  `llama.cpp` (ggml-org, the llama.cpp maintainers' own conversion) or
+  `community`. Community uploads need `--allow-community` to download.
+- **Licences are checked against the base model.** A quantisation or
+  fine-tune of `fishaudio/drama-3` stays under the Fish Audio Community
+  License, so a repository declaring Apache-2.0 or MIT is flagged as a
+  licence conflict.
+- **Before downloading:** sizes, SHA-256, whether an mmproj can clone (read
+  from its GGUF header with a small Range request), and a memory estimate
+  for your GPU (how much of the model stays on the GPU and how many MoE
+  experts go to RAM).
+- **Downloads** are pinned to a revision, verified by SHA-256, resumable
+  (Ctrl-C keeps the partial file; run the command again), and checked
+  against free disk space. Only GGUF data files are downloaded, never code.
+- **The active model is explicit.** If its files disappear, aivoice reports
+  it rather than substituting another model; `models use` stops a running
+  server that still has other weights loaded.
+
 - **Private server.** `llama-server` listens only on a UNIX socket in a
   0700 runtime directory (no TCP port), runs with `--offline` and no web UI,
   and aivoice only ever stops the exact process it started (PID, kernel start

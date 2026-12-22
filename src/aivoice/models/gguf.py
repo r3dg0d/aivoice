@@ -7,6 +7,7 @@ executed and the reader stops at the first malformed field. Large arrays
 
 from __future__ import annotations
 
+import io
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,25 +103,39 @@ def _value(fh: IO[bytes], vtype: int) -> Any:
 
 def read_gguf(path: Path, tensor_names: bool = True) -> GGUFInfo:
     with path.open("rb") as fh:
-        if fh.read(4) != _MAGIC:
-            raise GGUFError(f"{path.name} is not a GGUF file")
-        version = _read(fh, "<I")
-        if version not in (2, 3):
-            raise GGUFError(f"unsupported GGUF version {version}")
-        n_tensors = _read(fh, "<Q")
-        n_kv = _read(fh, "<Q")
-        if n_kv > 100_000 or n_tensors > 1_000_000:
-            raise GGUFError("implausible GGUF header")
-        meta: dict[str, Any] = {}
-        for _ in range(n_kv):
-            key = _string(fh)
-            meta[key] = _value(fh, _read(fh, "<I"))
-        names: list[str] = []
-        if tensor_names:
-            for _ in range(n_tensors):
-                names.append(_string(fh))
-                n_dims = _read(fh, "<I")
-                if n_dims > 8:
-                    raise GGUFError("implausible tensor rank")
-                fh.seek(8 * n_dims + 4 + 8, 1)
-        return GGUFInfo(version, meta, n_tensors, names)
+        return parse_gguf(fh, tensor_names, name=path.name)
+
+
+def read_gguf_bytes(data: bytes, tensor_names: bool = True) -> GGUFInfo:
+    """Parse a header prefix (for example the first MiB fetched with an HTTP range request).
+
+    Raises :class:`GGUFError` if the prefix is too short to hold the whole header.
+    """
+    return parse_gguf(io.BytesIO(data), tensor_names, name="header")
+
+
+def parse_gguf(fh: IO[bytes], tensor_names: bool = True, name: str = "file") -> GGUFInfo:
+    if fh.read(4) != _MAGIC:
+        raise GGUFError(f"{name} is not a GGUF file")
+    version = _read(fh, "<I")
+    if version not in (2, 3):
+        raise GGUFError(f"unsupported GGUF version {version}")
+    n_tensors = _read(fh, "<Q")
+    n_kv = _read(fh, "<Q")
+    if n_kv > 100_000 or n_tensors > 1_000_000:
+        raise GGUFError("implausible GGUF header")
+    meta: dict[str, Any] = {}
+    for _ in range(n_kv):
+        key = _string(fh)
+        meta[key] = _value(fh, _read(fh, "<I"))
+    names: list[str] = []
+    if tensor_names:
+        for _ in range(n_tensors):
+            names.append(_string(fh))
+            n_dims = _read(fh, "<I")
+            if n_dims > 8:
+                raise GGUFError("implausible tensor rank")
+            skip = 8 * n_dims + 4 + 8
+            if len(fh.read(skip)) != skip:
+                raise GGUFError("truncated GGUF header")
+    return GGUFInfo(version, meta, n_tensors, names)
