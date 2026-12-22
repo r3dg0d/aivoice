@@ -137,8 +137,8 @@ def find_runtime(settings: Drama3Settings | None = None) -> Runtime:
         except Drama3Error:
             continue
     raise Drama3Error(
-        f"no llama.cpp runtime found under {root}; unpack an official llama.cpp release "
-        "(with llama-server) there or set [drama3] runtime in config.toml"
+        f"no llama.cpp runtime found under {root}: run 'aivoice runtime install' "
+        "(or set [drama3] runtime in config.toml)"
     )
 
 
