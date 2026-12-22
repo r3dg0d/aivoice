@@ -1,78 +1,41 @@
 # aivoice
 
-Local voice studio for Linux: RVC voice conversion and Fish Audio Drama 3 text to speech, with safe model management, PipeWire routing, CUDA inference and a Quickshell UI.
+Local text to speech for Linux with **Fish Audio Drama 3**: voice cloning with recorded
+consent, a narration studio, and an experimental live voice. Everything runs on your own
+NVIDIA GPU; there is no account, API key or cloud service. *Built with Fish Audio.*
 
-Local voice conversion for Linux built around **RVC v2**, for creative,
-consented and disclosed synthetic audio.
+## Get started
 
-## Status
+You need Linux, an NVIDIA GPU with 24 GB of VRAM (about 17 GB free), 32 GB of RAM and 30 GB of
+disk (10 GB more while building the cloning decoder). Measured on an RTX 4090; smaller cards have not been tested.
 
-**In development.** Model management works today; voice conversion (the RVC
-inference engine, real-time PipeWire routing) is being built next.
-
-Working now:
-
-- **Search** RVC models on Hugging Face through its official API (the `rvc`
-  tag), with language, licence and architecture-hint filters and a
-  licensed-only view. `aivoice info` lists every file with its size and
-  SHA-256 and any sample audio before you download anything.
-- **Install** from Hugging Face (pinned to the inspected revision, SHA-256
-  verified), from a direct https link you paste (for catalog sites without an
-  API, such as AIVoices or voice-models.com), or from a local `.pth`/`.zip`.
-- **Untrusted files stay inert.** `.pth` checkpoints are pickles, which can
-  run code when opened. aivoice never opens them with PyTorch: a restricted
-  reader that can only rebuild arrays converts them to safetensors in a
-  separate process with memory/CPU/file limits and no network. ZIP archives
-  are checked for traversal, symlinks and bombs; downloads have a size cap.
-- **Compatibility inspection** from the weights themselves (not file names):
-  RVC v1 or v2, pitch or not, sample rate, hop size, speaker count, training
-  versus inference checkpoints, and whether an index matches the model.
-- **Library** with provenance (source, revision, hashes, licence),
-  favourites and deletion.
-
-```bash
-aivoice search --licensed-only
-aivoice search narrator --language en --architecture v2
-aivoice info OWNER/REPO
-aivoice install OWNER/REPO --file path/model.pth --index path/added.index --yes --progress
-aivoice import https://huggingface.co/OWNER/REPO/resolve/main/model.zip --yes
-aivoice import-file ~/Downloads/voice.zip
-aivoice list
-aivoice inspect NAME
-aivoice delete NAME --yes
+```sh
+nix profile install github:r3dg0d/aivoice/v0.1.0        # or: pip install "aivoice[asr] @ git+https://github.com/r3dg0d/aivoice@v0.1.0"
+aivoice runtime install --yes                           # official llama.cpp build, 679 MB
+aivoice models download ggml-org/drama-3-GGUF --yes --use   # 23.5 GB, resumable
+aivoice tts --text "Hello from my own computer." -o hello.wav
 ```
+
+For voice cloning, saved voices and narration, also build the decoder that can clone. It is
+converted from Fish Audio's own weights (9.9 GB download, removed afterwards):
+
+```sh
+nix run github:r3dg0d/aivoice/v0.1.0#cloning-decoder -- --yes
+aivoice asr install --yes        # optional: word check and live voice, 674 MB
+aivoice doctor                   # what is ready and what is missing
+aivoice benchmark                # speed and memory on your machine
+```
+
+The AI Voice Studio panel for Quickshell/iNiR is in
+[privsec-tools](https://github.com/r3dg0d/privsec-tools).
 
 Every command accepts `--json`. Exit codes: 0 ok, 1 error, 2 usage,
-3 refused (unsafe or incompatible model, size limit, approval needed),
+3 refused (needs `--yes` or `--consent`, unsafe or incompatible),
 4 provider or network error, 130 cancelled.
 
-Sources: Hugging Face is searched through its documented API. AIVoices has
-no API and disallows automated access to `/api` in robots.txt, and
-voice-models.com has no API or terms; aivoice does not scrape either, so
-paste the model's download link instead. Google Drive links are refused
-(they need an interactive confirmation); download in a browser and use
-`import-file`.
+## Text to speech
 
-Settings: `~/.config/aivoice/config.toml`:
-
-```toml
-[models]
-max_download_mb = 1024     # per file
-licensed_only = false      # hide models without a stated licence in search
-# dir = "~/voice-models"
-```
-
-An optional `HF_TOKEN` in `~/.config/aivoice/secrets.env` (mode 600) raises
-Hugging Face's rate limit.
-
-Planned next: RVC v1/v2 inference on CUDA (RMVPE pitch, retrieval index,
-pitch shift, protect, filter radius), offline and real-time conversion,
-PipeWire virtual microphone with clean teardown, measured latency, and the
-AI Voice Studio widget.
-
-## Local text to speech: Fish Audio Drama 3 (`drama3-local`)
-
-Optional, fully local TTS and zero-shot voice cloning with
+Fully local TTS and zero-shot voice cloning with
 [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) on your own
 NVIDIA GPU, through an official [llama.cpp](https://github.com/ggml-org/llama.cpp)
 release (no PyTorch, no Docker, no hosted API).
@@ -243,20 +206,25 @@ Python callers can use `aivoice.drama3.backend.speak()` and
 - **Cloning** needs the transcript of the reference and `--consent`
   (your own voice, or a voice whose owner agreed). It also needs an mmproj
   that contains the codec encoder; the ggml-org mmproj is decoder-only, so
-  convert one from the official weights with llama.cpp's
-  `convert_hf_to_gguf.py --mmproj` (`aivoice drama3 status` shows whether
-  cloning is available).
+  build one with `nix run github:r3dg0d/aivoice#cloning-decoder -- --yes`.
+  Without Nix, run `python -m aivoice.cloning_decoder --converter <llama.cpp b13132 source>`
+  in an environment with PyTorch and Transformers.
 - **Programmatic use:** `aivoice --json tts ... --progress` prints one JSON
   result on stdout (segments, timings, model, build) and progress events on
   stderr; `aivoice.drama3.backend.speak()` is the Python entry point.
 
-Measured on an RTX 4090 with the Q4_K_M GGUF (experts partly in RAM via
-`--fit`, about 7 GB of VRAM already used by the desktop): about 54 frames/s,
-RTF about 0.5 without a reference, warm time to first audio 0.8 s
-(4.3 s with a 10 s reference), peak VRAM about 22 GB of 24 GB, model load 4-9 s
-when the file is already in memory, about 26 s from disk. When enough RAM is free, the experts
-that do not fit on the GPU are read up front (`--load-mode none`): the first sentence after a
-cold start then takes 5 s instead of 55 s, and warm first audio drops to 0.6 s.
+`aivoice benchmark` on an RTX 4090, i9-14900K, 32 GB RAM (Q4_K_M, 22 GB of VRAM free):
+
+| | |
+|---|---|
+| load from disk | 24 s (4-9 s when the file is still in memory) |
+| first audio, no voice / 10 s reference | 0.6 s / 3.4 s |
+| speed, no voice / 10 s reference | 1.9x / 1.2x real time |
+| peak VRAM / server RAM | 19 GB / 13 GB |
+| wrong words (6 sentences, checked by Parakeet) | 0 |
+
+The experts that do not fit on the GPU are read into RAM up front when enough is free;
+otherwise they are memory-mapped, and the first sentences after a cold start are much slower.
 
 Drama 3 is licensed under the **Fish Audio Community License v1.0**:
 commercial use is allowed while your annual revenue is under USD 500,000;
@@ -264,6 +232,60 @@ display "Built with Fish Audio"; no imitation of identifiable people without
 consent; outputs must not be used to train other speech models; offering it
 as a hosted TTS service needs a separate licence. The weights are not part of
 this repository.
+
+## RVC model library
+
+An older part of aivoice finds and stores RVC voice-conversion models. It does **not** convert
+voices: there is no RVC engine in this release.
+
+- **Search** RVC models on Hugging Face through its official API (the `rvc`
+  tag), with language, licence and architecture-hint filters and a
+  licensed-only view. `aivoice info` lists every file with its size and
+  SHA-256 and any sample audio before you download anything.
+- **Install** from Hugging Face (pinned to the inspected revision, SHA-256
+  verified), from a direct https link you paste (for catalog sites without an
+  API, such as AIVoices or voice-models.com), or from a local `.pth`/`.zip`.
+- **Untrusted files stay inert.** `.pth` checkpoints are pickles, which can
+  run code when opened. aivoice never opens them with PyTorch: a restricted
+  reader that can only rebuild arrays converts them to safetensors in a
+  separate process with memory/CPU/file limits and no network. ZIP archives
+  are checked for traversal, symlinks and bombs; downloads have a size cap.
+- **Compatibility inspection** from the weights themselves (not file names):
+  RVC v1 or v2, pitch or not, sample rate, hop size, speaker count, training
+  versus inference checkpoints, and whether an index matches the model.
+- **Library** with provenance (source, revision, hashes, licence),
+  favourites and deletion.
+
+```bash
+aivoice search --licensed-only
+aivoice search narrator --language en --architecture v2
+aivoice info OWNER/REPO
+aivoice install OWNER/REPO --file path/model.pth --index path/added.index --yes --progress
+aivoice import https://huggingface.co/OWNER/REPO/resolve/main/model.zip --yes
+aivoice import-file ~/Downloads/voice.zip
+aivoice list
+aivoice inspect NAME
+aivoice delete NAME --yes
+```
+
+Sources: Hugging Face is searched through its documented API. AIVoices has
+no API and disallows automated access to `/api` in robots.txt, and
+voice-models.com has no API or terms; aivoice does not scrape either, so
+paste the model's download link instead. Google Drive links are refused
+(they need an interactive confirmation); download in a browser and use
+`import-file`.
+
+Settings: `~/.config/aivoice/config.toml`:
+
+```toml
+[models]
+max_download_mb = 1024     # per file
+licensed_only = false      # hide models without a stated licence in search
+# dir = "~/voice-models"
+```
+
+An optional `HF_TOKEN` in `~/.config/aivoice/secrets.env` (mode 600) raises
+Hugging Face's rate limit.
 
 ## Use policy
 

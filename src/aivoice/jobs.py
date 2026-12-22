@@ -34,6 +34,8 @@ ALLOWED = {
     ("voices", "preview"),
     ("models", "download"),
     ("asr", "install"),
+    ("runtime", "install"),
+    ("benchmark",),
 }
 KEEP_DAYS = 7
 
@@ -50,6 +52,12 @@ def _allowed(argv: list[str]) -> bool:
     return any(tuple(argv[: len(a)]) == a for a in ALLOWED)
 
 
+def _child_env() -> dict[str, str]:
+    """A packaged aivoice (Nix) extends sys.path in its launcher; a new interpreter needs it too."""
+    paths = [p for p in sys.path if p and Path(p).is_absolute()]
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(paths)}
+
+
 def submit(argv: list[str]) -> dict[str, Any]:
     if not argv or not _allowed(argv):
         allowed = ", ".join(" ".join(a) for a in sorted(ALLOWED))
@@ -64,6 +72,7 @@ def submit(argv: list[str]) -> dict[str, Any]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=_child_env(),
         close_fds=True,
     )
     start = None

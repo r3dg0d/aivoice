@@ -1696,9 +1696,10 @@ def build_parser() -> argparse.ArgumentParser:
     j.add_argument("--timeout", type=float, default=3600)
     jp.set_defaults(func=cmd_jobs)
 
-    from aivoice.cli_speech import add_parsers
+    from aivoice import cli_setup, cli_speech
 
-    add_parsers(sub)
+    cli_speech.add_parsers(sub)
+    cli_setup.add_parsers(sub)
 
     dp = sub.add_parser("doctor", help="local health report (runtime, weights, GPU, tools)")
     dp.set_defaults(func=cmd_doctor)
