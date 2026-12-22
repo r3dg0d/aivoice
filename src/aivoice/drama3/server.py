@@ -146,6 +146,23 @@ def server_args(rt: Runtime, w: Weights, s: Drama3Settings, socket: Path) -> lis
     ]
 
 
+def load_mode(w: Weights, s: Drama3Settings) -> str:
+    """``none`` reads the experts that stay in RAM up front; ``mmap`` pages them in on use.
+
+    Measured from a cold disk cache (RTX 4090, Q4_K_M, ~9.5 GB of experts in RAM): with mmap
+    the first sentence took 55 s after a 20 s load, with ``none`` 5.4 s after 26 s. It needs
+    that much free RAM, so memory-mapping stays the fallback.
+    """
+    from aivoice.drama3.catalog import estimate, probe_hardware
+
+    hw = probe_hardware()
+    est = estimate(w.model.stat().st_size, w.mmproj.stat().st_size, hw, s.fit_target_mib)
+    in_ram = est.get("experts_in_ram_gb")
+    if in_ram is None or hw.ram_available is None:
+        return "mmap"
+    return "none" if hw.ram_available / 1e9 >= in_ram + 5 else "mmap"
+
+
 def status() -> dict[str, Any]:
     st = read_state()
     if st is None:
@@ -171,6 +188,24 @@ def _tail(path: Path, n: int = 12) -> str:
     return "\n".join(keep[-n:])
 
 
+def _wait_ready(
+    sock: Path,
+    alive: Callable[[], bool],
+    timeout_s: float,
+    on_wait: Callable[[float], None] | None,
+) -> None:
+    client = Drama3Client(sock)
+    t0 = time.monotonic()
+    while not (sock.exists() and client.health()):
+        if not alive():
+            raise Drama3Error(f"llama-server stopped while loading:\n{_tail(log_path())}")
+        if time.monotonic() - t0 > timeout_s:
+            raise Drama3Error(f"llama-server did not become ready in {timeout_s:.0f} s")
+        if on_wait:
+            on_wait(time.monotonic() - t0)
+        time.sleep(0.25)
+
+
 def start(
     rt: Runtime,
     w: Weights,
@@ -183,6 +218,8 @@ def start(
     if current is not None:
         if current.owned():
             if current.model == str(w.model) and current.mmproj == str(w.mmproj):
+                # it may still be loading (started by another command)
+                _wait_ready(Path(current.socket), current.owned, timeout_s, on_wait)
                 return current
             raise Drama3Error(
                 "a Drama 3 server with different weights is running; stop it first "
@@ -195,7 +232,7 @@ def start(
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            server_args(rt, w, s, sock),
+            [*server_args(rt, w, s, sock), "--load-mode", load_mode(w, s)],
             stdin=subprocess.DEVNULL,
             stdout=fd,
             stderr=fd,
@@ -205,45 +242,37 @@ def start(
         )
     finally:
         os.close(fd)
-    start_time = None
-    for _ in range(50):
-        start_time = _proc_start(proc.pid)
-        if start_time is not None:
-            break
-        time.sleep(0.01)
-    if start_time is None:
-        raise Drama3Error(f"llama-server exited immediately:\n{_tail(log)}")
-    st = ServerState(
-        pid=proc.pid,
-        start_time=start_time,
-        server=str(rt.server),
-        socket=str(sock),
-        model=str(w.model),
-        mmproj=str(w.mmproj),
-        can_clone=w.can_clone,
-        started_at=time.time(),
-    )
-    write_json(_state_path(), st.to_json())
-    client = Drama3Client(sock)
-    t0 = time.monotonic()
-    try:
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                raise Drama3Error(f"llama-server stopped while loading (exit {rc}):\n{_tail(log)}")
-            if sock.exists() and client.health():
+    start_time: int | None = None
+    try:  # from here on, any interruption must not leave the server behind
+        for _ in range(50):
+            start_time = _proc_start(proc.pid)
+            if start_time is not None:
                 break
-            if time.monotonic() - t0 > timeout_s:
-                raise Drama3Error(f"llama-server did not become ready in {timeout_s:.0f} s")
-            if on_wait:
-                on_wait(time.monotonic() - t0)
-            time.sleep(0.25)
-        props = client.props()
+            time.sleep(0.01)
+        if start_time is None:
+            raise Drama3Error(f"llama-server exited immediately:\n{_tail(log)}")
+        st = ServerState(
+            pid=proc.pid,
+            start_time=start_time,
+            server=str(rt.server),
+            socket=str(sock),
+            model=str(w.model),
+            mmproj=str(w.mmproj),
+            can_clone=w.can_clone,
+            started_at=time.time(),
+        )
+        write_json(_state_path(), st.to_json())
+        _wait_ready(sock, lambda: proc.poll() is None, timeout_s, on_wait)
+        props = Drama3Client(sock).props()
         _verify_props(props, w)
         st.build = props.get("build_info")
         write_json(_state_path(), st.to_json())
     except BaseException:
-        _terminate(proc.pid, start_time, st)
+        proc.terminate()  # our own child, not yet reaped: the PID cannot have been reused
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
         _clear_state()
         raise
     return st

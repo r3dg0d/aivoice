@@ -5,7 +5,7 @@ UNIX socket given with ``--host``. Every /tts request body is appended to
 ``$FAKE_LLAMA_LOG`` so tests can inspect what the client sent.
 Behaviour switches (environment): FAKE_LLAMA_FAIL=1 exits during "loading";
 FAKE_LLAMA_MODEL overrides the reported model path; FAKE_LLAMA_DELAY sleeps per
-/tts request.
+/tts request; FAKE_LLAMA_LOAD is the pretend load time.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            ok = time.monotonic() - START > 0.3
+            ok = time.monotonic() - START > float(os.environ.get("FAKE_LLAMA_LOAD", "0.3"))
             self._json(200 if ok else 503, {"status": "ok" if ok else "loading"})
         elif self.path == "/props":
             model = os.environ.get("FAKE_LLAMA_MODEL") or arg("-m")

@@ -179,6 +179,46 @@ aivoice narrate export "Chapter 1" -o ch1.flac --lufs -16 --true-peak -1 --srt c
   long segment are timed by character count (approximate). Direction tags
   are removed; `--subtitle-speakers` prefixes cues with speaker names.
 
+### Speech recognition and checking the words
+
+```sh
+aivoice asr install --yes                    # Parakeet v3 int8 + Silero VAD, 674 MB, CPU only
+aivoice narrate check "Chapter 1"            # listens to the takes, lists words that differ
+aivoice asr transcribe clip.wav
+```
+
+`narrate check` transcribes each selected take and compares it with the script (spelling
+variants and numbers are folded). A flagged take is one to listen to, not proof of a mistake.
+Recognisers measured on the CPU (8 threads; 24 LibriSpeech clips, 20 Drama 3 sentences):
+
+| engine | human speech WER | Drama 3 WER | median per clip |
+|---|---|---|---|
+| **Parakeet TDT 0.6B v3 int8** (used) | 2.2 % | 0 % | 0.12-0.2 s |
+| Whisper small.en int8 | 4.2 % | 0.5 % | 1.1-1.2 s |
+| Whisper large-v3-turbo int8 (5 + 8 clips) | 2.7 % | 0 % | 4.4-4.8 s |
+| Moonshine base v2 (ONNX) | failed on 7 of 24 clips, all 9.9 s or longer | 0.9 % | 0.05 s |
+
+Parakeet is CC-BY-4.0 (NVIDIA), Silero VAD MIT, sherpa-onnx Apache-2.0.
+
+### Live voice (experimental)
+
+```sh
+aivoice devices
+aivoice live --input <microphone> --voice "My voice"     # Ctrl-C stops
+```
+
+Drama 3 has no speech-to-speech mode. `aivoice live` is a cascade: when you pause, your words
+are recognised and Drama 3 says them into a virtual microphone ("AI Voice microphone") that
+other applications can select. Expect one to three seconds of delay, and only the *words* carry over: your
+timing, emotion, laughter and accent do not. Recognition mistakes are spoken as heard.
+
+- Measured on the 4090 from the end of speech to the first sound out: 1.1-1.4 s without a voice
+  reference, 2.4-2.5 s with a 4 s one (independent recording of the virtual microphone; the
+  0.5 s pause that ends an utterance is included). Each extra second of reference adds about
+  0.35 s, so use a short voice for live.
+- Audio is processed in memory on this computer and never saved. The microphone is released and
+  the virtual devices are removed when it stops, also if it is killed.
+
 ### Using aivoice from other programs (FilmCraft and similar)
 
 Every command takes `--json` and prints one JSON object on stdout (`kind`
@@ -213,7 +253,10 @@ Python callers can use `aivoice.drama3.backend.speak()` and
 Measured on an RTX 4090 with the Q4_K_M GGUF (experts partly in RAM via
 `--fit`, about 7 GB of VRAM already used by the desktop): about 54 frames/s,
 RTF about 0.5 without a reference, warm time to first audio 0.8 s
-(4.3 s with a 10 s reference), peak VRAM about 22 GB of 24 GB, model load 4-9 s.
+(4.3 s with a 10 s reference), peak VRAM about 22 GB of 24 GB, model load 4-9 s
+when the file is already in memory, about 26 s from disk. When enough RAM is free, the experts
+that do not fit on the GPU are read up front (`--load-mode none`): the first sentence after a
+cold start then takes 5 s instead of 55 s, and warm first audio drops to 0.6 s.
 
 Drama 3 is licensed under the **Fish Audio Community License v1.0**:
 commercial use is allowed while your annual revenue is under USD 500,000;

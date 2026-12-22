@@ -15,13 +15,13 @@
           pyproject = true;
           src = ./.;
           build-system = [ pkgs.python3Packages.hatchling ];
-          dependencies = with pkgs.python3Packages; [ httpx numpy ];
+          dependencies = with pkgs.python3Packages; [ httpx numpy sherpa-onnx ];
           nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
           pythonImportsCheck = [ "aivoice" ];
           # unshare runs the model-conversion worker without network access.
           makeWrapperArgs = [ "--prefix" "PATH" ":" "${pkgs.util-linux}/bin" ];
           meta = {
-            description = "Local RVC voice conversion studio for Linux: safe model management, PipeWire routing, CUDA inference, Quickshell UI.";
+            description = "Local voice studio for Linux: Fish Audio Drama 3 text to speech, voice cloning, narration and an experimental live mode.";
             license = pkgs.lib.licenses.mit;
             mainProgram = "aivoice";
           };

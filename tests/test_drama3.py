@@ -280,3 +280,25 @@ def test_drama3_cli_status_start_stop(env: Path, capsys: pytest.CaptureFixture[s
     assert server.read_state() is not None  # a server we did not start here stays up
     rc, doc = run_json(["drama3", "stop"], capsys)
     assert rc == 0 and doc["stopped"] is True
+
+
+def test_load_mode_needs_enough_free_ram(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aivoice.drama3 import catalog
+
+    w, s = find_weights(), load_drama3_settings()
+    gib = 1 << 30
+
+    def pick(model_gb: float, ram_gib: int, vram_gib: int | None = 18) -> str:
+        with w.model.open("r+b") as fh:
+            fh.truncate(int(model_gb * 1e9))  # sparse
+        vram = vram_gib * gib if vram_gib else None
+        monkeypatch.setattr(
+            catalog,
+            "probe_hardware",
+            lambda: catalog.Hardware(24 * gib, vram, 32 * gib, ram_gib * gib),
+        )
+        return server.load_mode(w, s)
+
+    assert pick(20.5, 20) == "none"  # ~8 GB of experts in RAM, plenty free
+    assert pick(20.5, 10) == "mmap"  # would leave too little memory for everything else
+    assert pick(20.5, 20, None) == "mmap"  # no GPU information: do not guess

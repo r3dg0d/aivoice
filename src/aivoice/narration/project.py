@@ -504,6 +504,46 @@ def render(
     return made
 
 
+def check(
+    p: Project,
+    ears: Any,
+    refs: list[str] | None = None,
+    progress: Callable[[int, int, dict[str, Any]], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Transcribe the selected takes and compare them with what they were asked to say.
+
+    ``ears`` is an :class:`aivoice.asr.Recognizer`. The result is stored with each take; a
+    flagged take is one to listen to, not proof of a mistake (names and whispers are hard).
+    """
+    from aivoice.asr import NAME, compare
+
+    out = []
+    with p.lock():
+        todo = [s for s in targets(p, refs, "all") if p.status(s) != "missing"]
+        for i, seg in enumerate(todo):
+            if cancelled and cancelled():
+                raise KeyboardInterrupt
+            take = p.take(seg)
+            if take is None:
+                continue
+            audio, rate = _read_wav(p.dir / take["file"])
+            heard = ears.transcribe(audio, rate)
+            c = compare(dirn.spoken(take["spoken_text"]), heard)
+            take["check"] = {
+                "ok": c.ok,
+                "error_rate": round(c.error_rate, 3),
+                "differences": c.differences,
+                "heard": heard,
+                "engine": NAME,
+            }
+            p.save()
+            out.append({"position": p.position(seg), "take": take["n"], **take["check"]})
+            if progress:
+                progress(i, len(todo), out[-1])
+    return out
+
+
 # ---- assembly --------------------------------------------------------------------------
 
 
